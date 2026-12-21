@@ -4,13 +4,22 @@ A community model provider that uses the local Mistral Vibe CLI over Agent Clien
 
 ## Install
 
-Requires Hermes Agent **0.23.4 or newer**, `uv`, and **Mistral Vibe 2.24.5**. The release was tested on macOS. Install and sign in to Vibe first:
+Requires Hermes Agent **0.23.4 or newer**, `uv`, and **Mistral Vibe 2.24.5**. Tested on macOS and Linux (POSIX `sh`, no OS-specific code). Install and sign in to Vibe first:
 
 ```sh
 uv tool install mistral-vibe==2.24.5
 vibe --setup
 hermes plugins install Thorballer/hermes-mistral-acp --enable
 ```
+
+Already running a different global Vibe (the plugin refuses any version but 2.24.5)? Keep it and give the plugin its own copy instead of the `uv tool install` line. The launcher prefers this venv (override the path with `HERMES_MISTRAL_ACP_VIBE_DIR`); sign-in is still shared through Vibe's own config:
+
+```sh
+d="${XDG_DATA_HOME:-$HOME/.local/share}/hermes-mistral-acp/vibe"
+uv venv "$d" && uv pip install --python "$d/bin/python" mistral-vibe==2.24.5
+```
+
+A newer global Vibe may have written config that 2.24.5 cannot parse (e.g. `thinking = "xhigh"`, which fails with a `VibeConfigSchema` validation error). Create `"$d/home"` to opt in to a private `VIBE_HOME` for the plugin; the launcher uses it unless `VIBE_HOME` is already set. Sign in there with `VIBE_HOME="$d/home" "$d/bin/vibe" --setup`, or link your existing `~/.vibe/.env` into it.
 
 Select **Mistral Vibe (ACP)** in `/model`, or use `hermes -z 'Reply with OK.' --provider mistral-acp -m deepseek-v4-1-flash-1017`. Model choices are Mistral Large 4, GLM 5.3, GLM 5.3 Flash, and DeepSeek V4.1 Flash, subject to Vibe's session model configuration and your Mistral account. Use the Vibe CLI to configure models not offered by its default installation; the plugin will reject an unavailable model rather than silently switch. Aliases: `large`, `glm`, `glm-flash`, and `deepseek`.
 

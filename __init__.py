@@ -25,7 +25,8 @@ class VibeTransport(ACPClient):
     marker_base_url = 'process://mistral-vibe-native'
     placeholder_model = 'mistral-acp'
     label = 'Mistral Vibe ACP'
-    missing_command_hint = 'Install the supported Vibe version: uv tool install mistral-vibe==2.24.5.'
+    missing_command_hint = ('Install the supported Vibe version: uv tool install mistral-vibe==2.24.5 '
+                            '(or see the README for a plugin-private venv).')
     auth_required_hint = 'Sign in using the Mistral Vibe CLI: vibe --setup.'
 
     def _spawn(self):

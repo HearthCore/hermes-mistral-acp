@@ -1,13 +1,28 @@
 #!/bin/sh
 set -eu
-tool_root=${UV_TOOL_DIR:-}
-if [ -z "$tool_root" ] && command -v uv >/dev/null 2>&1; then
-    tool_root=$(uv tool dir 2>/dev/null) || tool_root=
+# Prefer a plugin-private venv holding the pinned Vibe, so a newer global
+# `vibe` (uv tool) can stay installed. Fall back to the uv tool install.
+data_home=${XDG_DATA_HOME:-$HOME/.local/share}
+private=${HERMES_MISTRAL_ACP_VIBE_DIR:-$data_home/hermes-mistral-acp/vibe}
+vibe_python=$private/bin/python
+if [ -x "$vibe_python" ]; then
+    # Opt-in: a sibling "home" dir isolates the pinned Vibe from a newer global
+    # Vibe's ~/.vibe config, which the older release may fail to parse.
+    if [ -z "${VIBE_HOME:-}" ] && [ -d "$private/home" ]; then
+        VIBE_HOME=$private/home
+        export VIBE_HOME
+    fi
+else
+    tool_root=${UV_TOOL_DIR:-}
+    if [ -z "$tool_root" ] && command -v uv >/dev/null 2>&1; then
+        tool_root=$(uv tool dir 2>/dev/null) || tool_root=
+    fi
+    tool_root=${tool_root:-$data_home/uv/tools}
+    vibe_python="$tool_root/mistral-vibe/bin/python"
 fi
-tool_root=${tool_root:-${XDG_DATA_HOME:-$HOME/.local/share}/uv/tools}
-vibe_python="$tool_root/mistral-vibe/bin/python"
 if [ ! -x "$vibe_python" ]; then
-    printf '%s\n' 'Install Vibe with: uv tool install mistral-vibe==2.24.5' >&2
+    printf '%s\n' 'Install Vibe with: uv tool install mistral-vibe==2.24.5' \
+        'or keep your global Vibe: uv venv "${XDG_DATA_HOME:-$HOME/.local/share}/hermes-mistral-acp/vibe" && uv pip install --python "${XDG_DATA_HOME:-$HOME/.local/share}/hermes-mistral-acp/vibe/bin/python" mistral-vibe==2.24.5' >&2
     exit 1
 fi
 exec "$vibe_python" -I "$(dirname "$0")/vibe_session_model.py" "$@"
