@@ -30,6 +30,24 @@ def session_model_setter(original, operation, response, invalid_request, layer):
     return set_config_option
 
 
+def offer_catalog_models():
+    """Add the account's live Mistral chat models to Vibe's defaults so they appear in the
+    session model list. A user-defined model with the same alias still wins. Fails soft."""
+    from vibe.core.config import vibe_schema
+    from vibe.core.config.models import ModelConfig
+
+    catalog = runpy.run_path(str(Path(__file__).with_name("vibe_model_catalog.py")))
+    provider = vibe_schema.DEFAULT_PROVIDERS[0]  # Mistral's own host only: never send the key elsewhere
+    vibe_schema.load_dotenv_values()
+    models = catalog["refresh"](provider.api_base, os.environ.get(provider.api_key_env_var))
+    known = {m.alias for m in vibe_schema.DEFAULT_MODELS}
+    for item in models or []:
+        if item["id"] not in known:
+            vibe_schema.DEFAULT_MODELS.append(ModelConfig(
+                name=item["id"], provider=provider.name, alias=item["id"], display_name=item["label"],
+                temperature=1.0 if item["reasoning"] else 0.2, supports_images=item["vision"]))
+
+
 def main():
     installed = version("mistral-vibe")
     if installed != SUPPORTED_VERSION:
@@ -62,6 +80,7 @@ def main():
         )
         install = runpy.run_path(str(Path(__file__).with_name("vibe_native_completion.py")))["install"]
         install(VibeAcpAgent)
+        offer_catalog_models()
     vibe_main()
 
 

@@ -21,7 +21,11 @@ uv venv "$d" && uv pip install --python "$d/bin/python" mistral-vibe==2.24.5
 
 A newer global Vibe may have written config that 2.24.5 cannot parse (e.g. `thinking = "xhigh"`, which fails with a `VibeConfigSchema` validation error). Create `"$d/home"` to opt in to a private `VIBE_HOME` for the plugin; the launcher uses it unless `VIBE_HOME` is already set. Sign in there with `VIBE_HOME="$d/home" "$d/bin/vibe" --setup`, or link your existing `~/.vibe/.env` into it.
 
-Select **Mistral Vibe (ACP)** in `/model`, or use `hermes -z 'Reply with OK.' --provider mistral-acp -m deepseek-v4-1-flash-1017`. Model choices are Mistral Large 4, GLM 5.3, GLM 5.3 Flash, and DeepSeek V4.1 Flash, subject to Vibe's session model configuration and your Mistral account. Use the Vibe CLI to configure models not offered by its default installation; the plugin will reject an unavailable model rather than silently switch. Aliases: `large`, `glm`, `glm-flash`, and `deepseek`.
+Select **Mistral Vibe (ACP)** in `/model`, or use `hermes -z 'Reply with OK.' --provider mistral-acp -m mistral-5-flash`. Aliases: `large`, `flash`, `nano`, `medium`, `glm`, `glm-flash`, `deepseek`.
+
+### Which models are offered
+
+The list is live. On startup the Vibe child calls Mistral's `GET /v1/models` with Vibe's own sign-in, keeps chat models that support function calling (no audio, OCR, embedding, moderation or deprecated rows, one id per underlying model) and adds them to the session model list. It caches the result for 10 minutes in `$XDG_CACHE_HOME/hermes-mistral-acp/models.json`. Hermes reads that file, with no credentials, for the `/model` picker and each model's context window. Today that includes Mistral 5 Flash and Nano, Large 4, Medium, Small, Ministral, Codestral, GLM and DeepSeek. Models defined in your own Vibe config keep priority for the same alias. If the API is unreachable the last cache, then a built-in list, is used. The plugin rejects an unavailable model rather than silently switch.
 
 ## Security, privacy and compatibility
 

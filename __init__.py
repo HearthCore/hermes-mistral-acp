@@ -57,11 +57,28 @@ class VibeTransport(ACPClient):
 
 
 _STREAM = ContextVar('mistral_acp_stream', default=None)
+_catalog = _load_sibling('vibe_model_catalog')
 _native = _load_sibling('native_provider')
 _client = _native.client_class(VibeTransport, _STREAM, _load_sibling('live_stream'), _load_sibling('warm_session'))
 
 
 class MistralACPProfile(ProviderProfile):
+    def fetch_models(self, **_):
+        """The account's tool-calling chat models. The Vibe child fetches Mistral's `/v1/models` with
+        Vibe's own sign-in and caches it; Hermes only reads that cache, never a credential."""
+        models = _catalog.read_cache(_catalog.TTL_SECONDS)
+        if models is None:
+            try:
+                _client().list_models()  # a fresh child refreshes the cache while it starts
+            except Exception:
+                pass
+            models = _catalog.read_cache()
+        return [m['id'] for m in models] if models else None
+
+    def get_model_context_length(self, model):
+        wanted = self.model_aliases.get(model, model)
+        return next((m['context'] for m in _catalog.read_cache() or () if m['id'] == wanted), None)
+
     def create_client(self, **kwargs):
         # Always use this package's scoped launcher, not an inherited launcher
         # path or argv from a prior plugin revision or CLI installation.
@@ -86,8 +103,11 @@ register_provider(MistralACPProfile(
     supports_health_check=False,
     supports_vision=False,
     supports_streaming=True,
-    fallback_models=('mistral-large-4', 'zai-glm-5-3', 'zai-glm-5-3-flash', 'deepseek-v4-1-flash-1017'),
-    model_aliases={'large': 'mistral-large-4', 'glm': 'zai-glm-5-3',
+    # Offline floor; the live catalog (fetch_models) adds whatever else the account can use.
+    fallback_models=('mistral-large-4', 'mistral-5-flash', 'mistral-5-nano', 'mistral-medium-latest',
+                     'zai-glm-5-3', 'zai-glm-5-3-flash', 'deepseek-v4-1-flash-1017'),
+    model_aliases={'large': 'mistral-large-4', 'flash': 'mistral-5-flash', 'nano': 'mistral-5-nano',
+                   'medium': 'mistral-medium-latest', 'glm': 'zai-glm-5-3',
                    'glm-flash': 'zai-glm-5-3-flash', 'deepseek': 'deepseek-v4-1-flash-1017',
                    'ds': 'deepseek-v4-1-flash-1017'},
 ))
