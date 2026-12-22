@@ -82,6 +82,29 @@ class NativeProviderTest(unittest.TestCase):
         assert isinstance(response, NS)
         self.assertEqual(response.choices[0].message.tool_calls[0].function.name, "read_file")
 
+    def test_temperature_never_reaches_vibe(self):
+        payloads = []
+
+        class ACPBase:
+            @contextmanager
+            def _session(self, seconds, *, allow_file_requests):
+                def send(method, params, **options):
+                    payloads.append(params)
+                    return RESULT
+                yield {"sessionId": "session"}, send
+
+            def _select_requested_model(self, session, request, requested):
+                pass
+
+        c = client_class(ACPBase, ContextVar("test", default=None), live_stream)()
+        for temperature in (0.2, 1.0, 0, None):
+            c._create_chat_completion(model="fixture", messages=MESSAGES, temperature=temperature,
+                                      max_tokens=7)
+        self.assertEqual(len(payloads), 4)
+        for payload in payloads:
+            self.assertNotIn("temperature", payload)
+            self.assertEqual(payload["maxTokens"], 7)
+
     def test_preserves_call_ids_and_usage(self):
         response = response_from_wire(RESULT, stream=True)
         assert isinstance(response, list)

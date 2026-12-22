@@ -113,8 +113,8 @@ def client_class(base, stream_context, live, warm=None):
                 self._select_requested_model(session, request, requested)
                 payload = dict(sessionId=session["sessionId"], model=requested, messages=messages or [],
                                tools=tools or [], toolChoice=tool_choice, stream=stream)
-                if options.get("temperature") is not None:
-                    payload["temperature"] = options["temperature"]
+                # Never forward temperature: Mistral 5 rejects anything but 1.0 (HTTP 400), and
+                # request middleware may inject one. Vibe applies the model's own default.
                 if (limit := options.get("max_tokens") or options.get("max_completion_tokens")) is not None:
                     payload["maxTokens"] = limit
                 result = request(METHOD, payload, text_parts=live.StreamText(sink) if sink is not None else None)
