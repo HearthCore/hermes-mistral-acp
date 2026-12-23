@@ -30,6 +30,18 @@ def session_model_setter(original, operation, response, invalid_request, layer):
     return set_config_option
 
 
+def take_vibe_home(argv):
+    """Remove an operator-bound ``--vibe-home PATH`` pair from *argv* in place; return PATH or None."""
+    if "--vibe-home" not in argv:
+        return None
+    index = argv.index("--vibe-home")
+    if index + 1 >= len(argv):
+        raise SystemExit("--vibe-home needs a path")
+    path = argv[index + 1]
+    del argv[index:index + 2]
+    return path
+
+
 def main():
     installed = version("mistral-vibe")
     if installed != SUPPORTED_VERSION:
@@ -39,6 +51,9 @@ def main():
         )
     if "--hermes-native" in sys.argv[1:]:
         sys.argv.remove("--hermes-native")
+    # Only the launcher's trusted binding selects an account; a bound Vibe home is set before Vibe reads it.
+    if (vibe_home := take_vibe_home(sys.argv)) is not None:
+        os.environ["VIBE_HOME"] = vibe_home
     # Child-only overrides. The vendor CLI remains the owner of its sign-in;
     # do not inherit a metered key supplied by the Hermes process.
     os.environ.pop("MISTRAL_API_KEY", None)

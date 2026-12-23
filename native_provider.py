@@ -1,10 +1,71 @@
 """Hermes-side client for structured inference through the local Vibe ACP extension."""
+import json
+import logging
+import os
+import stat
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace as NS
 
 METHOD = "_hermes/v1/complete"
 STALL_SECONDS = 40.0
+PROFILE_BINDINGS_ENV = "MISTRAL_ACP_PROFILE_VIBE_HOMES"
+ROUTED_REFUSAL = "Mistral Vibe ACP is available only in the local launch profile"
+log = logging.getLogger("mistral_acp.native")
+
+
+def load_profile_bindings(raw):
+    """Parse the operator's launch-side map ``{profile home: dedicated Vibe home}``.
+
+    Read once from the launch environment, never from a profile's own ``.env`` or a request.
+    Malformed input fails closed to an empty map (no routed profile is bound).
+    """
+    if not raw or not raw.strip():
+        return {}
+    from hermes_constants import hermes_home_key
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        log.error("%s is not valid JSON; no routed profile is bound", PROFILE_BINDINGS_ENV)
+        return {}
+    if not isinstance(data, dict):
+        log.error("%s must be a JSON object; no routed profile is bound", PROFILE_BINDINGS_ENV)
+        return {}
+    bindings = {}
+    for profile_home, vibe_home in data.items():
+        if not (isinstance(profile_home, str) and isinstance(vibe_home, str)
+                and Path(profile_home).is_absolute() and Path(vibe_home).is_absolute()):
+            log.error("%s: skipping an entry that is not two absolute paths", PROFILE_BINDINGS_ENV)
+            continue
+        bindings[hermes_home_key(profile_home)] = str(Path(vibe_home))
+    return bindings
+
+
+_BINDINGS = load_profile_bindings(os.environ.get(PROFILE_BINDINGS_ENV))
+
+
+def _owned_private_dir(path):
+    """A real directory (not a symlink), owned by this user, with no group/other permission bits."""
+    target = Path(path)
+    try:
+        info = target.lstat()
+    except OSError:
+        return False
+    return (stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+            and info.st_uid == os.getuid() and not info.st_mode & 0o077)
+
+
+def _is_launch_account(vibe_home):
+    """True when *vibe_home* is the launch user's own Vibe account (implicit inheritance)."""
+    launch = [Path.home() / ".vibe"]
+    if env_home := os.environ.get("VIBE_HOME"):
+        launch.append(Path(env_home))
+    return any(Path(vibe_home).resolve() == candidate.resolve() for candidate in launch)
+
+
+def pool_key(home, vibe_home, command, args, cwd, model):
+    """Warm-worker identity: a lease never crosses profile, account, command, args, workspace or model."""
+    return (home, vibe_home, stable_command_key(command), tuple(args), cwd, model)
 
 
 def repair_launcher(command, default):
@@ -92,6 +153,45 @@ def _pool_home():
     return home
 
 
+def _routed_profile_home():
+    """Home of a routed (non-launch) turn that proves its own identity, else None.
+
+    Requires a local scope and a secret scope stamped with the same home; anything less stays refused.
+    """
+    from hermes_constants import get_hermes_home, get_routing_process_hermes_home, hermes_home_key
+    from hermes_scope import current_state
+
+    state = current_state()
+    scope, secrets = state.scope, state.secrets
+    if scope is None or not scope.is_local or secrets is None or not secrets.profile_home:
+        return None
+    home = hermes_home_key(get_hermes_home())
+    if home == hermes_home_key(get_routing_process_hermes_home()):
+        return None
+    if hermes_home_key(scope.home()) != home or hermes_home_key(secrets.profile_home) != home:
+        return None
+    return home
+
+
+def _pool_binding():
+    """``(pool home, dedicated Vibe home or None)`` for a warm lease, or None to refuse.
+
+    The launch profile keeps its own account (None). A routed profile is served only when the
+    operator bound it in the launch environment to a dedicated, owner-only Vibe home that is not the
+    launch user's account. Nothing here inherits the launch account implicitly.
+    """
+    home = _pool_home()
+    if home is not None:
+        return home, None
+    home = _routed_profile_home()
+    if home is None:
+        return None
+    vibe_home = _BINDINGS.get(home)
+    if vibe_home is None or _is_launch_account(vibe_home) or not _owned_private_dir(vibe_home):
+        return None
+    return home, vibe_home
+
+
 def client_class(base, stream_context, live, warm=None):
     class NativeVibeClient(base):
         marker_base_url = "process://mistral-vibe-native"
@@ -123,17 +223,18 @@ def client_class(base, stream_context, live, warm=None):
                 return response_from_wire(result, stream=stream)
 
             def complete(sink):
-                home = _pool_home() if warm is not None else None
-                if warm is not None and home is None:
-                    raise RuntimeError('Mistral Vibe ACP is available only in the local launch profile')
+                binding = _pool_binding() if warm is not None else None
+                if warm is not None and binding is None:
+                    raise RuntimeError(ROUTED_REFUSAL)
                 if warm is not None:
-                    key = (home, stable_command_key(self._acp_command), tuple(self._acp_args),
-                           self._acp_cwd, requested)
+                    home, vibe_home = binding
+                    args = tuple(self._acp_args) + (('--vibe-home', vibe_home) if vibe_home else ())
+                    key = pool_key(home, vibe_home, self._acp_command, args, self._acp_cwd, requested)
                     worker_type = warm.Worker
 
                     def create():
                         # A pool worker outlives the disposable SDK wrapper for a single call.
-                        owner = type(self)(acp_command=self._acp_command, acp_args=self._acp_args,
+                        owner = type(self)(acp_command=self._acp_command, acp_args=args,
                                            acp_cwd=self._acp_cwd)
                         return worker_type(owner)
 

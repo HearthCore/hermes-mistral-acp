@@ -31,6 +31,29 @@ If Mistral's classifier requires the Vibe agent loop to have run, that bypass is
 
 Verify empirically after a billing-period reset: note the Vibe Code budget percentage and the API usage figure, run several turns, and re-check. If Vibe moved and API did not, the carve-out applies.
 
+## Operator-bound routed profiles (opt-in, default off)
+
+By default a routed Hermes profile (for example `developer` served from a launch process of another profile) is refused before any subprocess starts. Serving one is an explicit operator decision, made in the launch environment, never in a profile's own `.env` or in a request:
+
+- `MISTRAL_ACP_PROFILE_VIBE_HOMES` is a JSON object mapping an absolute profile home to a **dedicated** absolute Vibe home, for example `{"/root/.hermes/profiles/developer": "/root/.hermes/profiles/developer/vibe-home"}`.
+- The Vibe home must be a real directory (no symlink), owned by the gateway user, mode `0700`, and must not be the launch user's own Vibe account (`~/.vibe` or the launch `VIBE_HOME`). Any other shape refuses the profile.
+- The routed turn must carry a local scope whose home and stamped secret home both equal the mapped profile home. Hosted scopes and unstamped or foreign secrets are refused.
+- Each bound profile gets its own warm-worker pool key (profile, Vibe home, command, args, workspace, model). The worker runs `vibe-acp` with `--vibe-home` set, so the Vibe sign-in and `config.toml` come from that dedicated home. Nothing is copied from the launch account or from Hermes secrets.
+
+Activation (pilot: developer), done by the operator and not by this plugin:
+
+1. Install the pinned Vibe 2.24.5 (`uv tool install mistral-vibe==2.24.5`) and make sure the launcher resolves it (see Limitations).
+2. Create the dedicated home with mode `0700` and sign in there yourself: `mkdir -m 700 <vibe-home>`, then `VIBE_HOME=<vibe-home> vibe --setup`. Do not copy `.env`, keychain entries or `config.toml` from another home.
+3. Set `MISTRAL_ACP_PROFILE_VIBE_HOMES` in the gateway launch environment (systemd unit or equivalent), then restart the gateway through the normal approved process. The plugin reads the variable once at load; a malformed value logs an error and binds nothing.
+
+Rollback: unset `MISTRAL_ACP_PROFILE_VIBE_HOMES` (or remove the profile's entry) and restart the gateway. Routed requests are refused again immediately after the restart. The dedicated Vibe home can be kept or deleted by the operator; the plugin never writes to it beyond what Vibe itself does.
+
+Limitations:
+- A bound Vibe home is a separate account only if the operator signs in with a separate Mistral account or key. The plugin does not verify billing or account identity.
+- `/etc/mistral-vibe` (managed config) and the Vibe installation are shared by all profiles on the host.
+- Only the warm, structured path is bound. The one-shot path has no binding and stays unavailable to routed profiles.
+- Unit tests cover the decision logic and the shim argument handling; live inference was not exercised for this change.
+
 ## Development
 
 This provider builds on Hermes's shared `ACPClient`. Run `PYTHONPATH=/path/to/hermes-agent python3 -m unittest discover -p 'test_*.py'` and `hermes plugins validate "$PWD" --install-deps`. Compatibility with Vibe is pinned because the subprocess shim uses its Python runtime internals.
