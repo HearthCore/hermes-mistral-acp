@@ -30,10 +30,30 @@ class VibeTransport(ACPClient):
     auth_required_hint = 'Sign in using the Mistral Vibe CLI: vibe --setup.'
 
     def _spawn(self):
+        # Also gate the inherited short-lived ACP routes (including discovery).
+        # The warm pool already computes the binding before leasing a worker.
+        binding = _native._pool_binding()
+        if binding is None:
+            raise RuntimeError(_native.ROUTED_REFUSAL)
+        args = tuple(self._acp_args)
+        home = binding[1]
+        if home is not None:
+            if args[-2:] != ('--vibe-home', home):
+                raise RuntimeError(_native.ROUTED_REFUSAL)
+            args = args[:-2]
+        if _native.bound_launcher_args(args, binding) != tuple(self._acp_args):
+            raise RuntimeError(_native.ROUTED_REFUSAL)
         process = super()._spawn()
         if (stream := _STREAM.get()) is not None:
             stream.attach(process.terminate)
         return process
+
+    def list_models(self, *, timeout_seconds=15.0):
+        binding = _native._pool_binding()
+        args = _native.bound_launcher_args(self._acp_args, binding)
+        # Client wrappers may be shared across concurrent turns; never mutate argv in place.
+        owner = type(self)(acp_command=self._acp_command, acp_args=args, acp_cwd=self._acp_cwd)
+        return ACPClient.list_models(owner, timeout_seconds=timeout_seconds)
 
     @staticmethod
     def _model_option(result):
@@ -87,6 +107,8 @@ class MistralACPProfile(ProviderProfile):
     def fetch_models(self, **_):
         """The account's tool-calling chat models. The Vibe child fetches Mistral's `/v1/models` with
         Vibe's own sign-in and caches it; Hermes only reads that cache, never a credential."""
+        if _native._pool_binding() is None:
+            return None
         models = _catalog.read_cache(_catalog.TTL_SECONDS)
         if models is None:
             try:
