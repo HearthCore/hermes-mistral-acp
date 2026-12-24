@@ -3,64 +3,72 @@ import json
 import logging
 import os
 import stat
+from asyncio import to_thread
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace as NS
 
 METHOD = "_hermes/v1/complete"
 STALL_SECONDS = 40.0
-PROFILE_BINDINGS_ENV = "MISTRAL_ACP_PROFILE_VIBE_HOMES"
+# Launch-environment only (never a profile .env or a request). Deny by default.
+SHARED_VIBE_HOME_ENV = "MISTRAL_ACP_SHARED_VIBE_HOME"
+ROUTED_PROFILE_HOMES_ENV = "MISTRAL_ACP_ROUTED_PROFILE_HOMES"
 ROUTED_REFUSAL = "Mistral Vibe ACP is available only in the local launch profile"
 log = logging.getLogger("mistral_acp.native")
 
 
-def load_profile_bindings(raw):
-    """Parse the operator's launch-side map ``{profile home: dedicated Vibe home}``.
-
-    Read once from the launch environment, never from a profile's own ``.env`` or a request.
-    Malformed input fails closed to an empty map (no routed profile is bound).
-    """
+def load_shared_vibe_home(raw):
+    """The one operator-set Vibe home shared by all allowlisted routed profiles, or None."""
     if not raw or not raw.strip():
-        return {}
+        return None
+    if not Path(raw.strip()).is_absolute():
+        log.error("%s must be an absolute path; routed profiles stay refused", SHARED_VIBE_HOME_ENV)
+        return None
+    return str(Path(raw.strip()))
+
+
+def load_routed_profiles(raw):
+    """Canonical allowlist of profile homes that may be served from the shared Vibe home."""
+    if not raw or not raw.strip():
+        return frozenset()
     from hermes_constants import hermes_home_key
     try:
         data = json.loads(raw)
     except ValueError:
-        log.error("%s is not valid JSON; no routed profile is bound", PROFILE_BINDINGS_ENV)
-        return {}
-    if not isinstance(data, dict):
-        log.error("%s must be a JSON object; no routed profile is bound", PROFILE_BINDINGS_ENV)
-        return {}
-    bindings = {}
-    for profile_home, vibe_home in data.items():
-        if not (isinstance(profile_home, str) and isinstance(vibe_home, str)
-                and Path(profile_home).is_absolute() and Path(vibe_home).is_absolute()):
-            log.error("%s: skipping an entry that is not two absolute paths", PROFILE_BINDINGS_ENV)
+        log.error("%s is not valid JSON; no routed profile is allowed", ROUTED_PROFILE_HOMES_ENV)
+        return frozenset()
+    if not isinstance(data, list):
+        log.error("%s must be a JSON list of absolute profile homes", ROUTED_PROFILE_HOMES_ENV)
+        return frozenset()
+    homes = set()
+    for entry in data:
+        if not isinstance(entry, str) or not Path(entry).is_absolute():
+            log.error("%s: skipping an entry that is not an absolute path", ROUTED_PROFILE_HOMES_ENV)
             continue
-        bindings[hermes_home_key(profile_home)] = str(Path(vibe_home))
-    return bindings
+        homes.add(hermes_home_key(entry))
+    return frozenset(homes)
 
 
-_BINDINGS = load_profile_bindings(os.environ.get(PROFILE_BINDINGS_ENV))
+def _load_launch_config():
+    try:
+        return (load_shared_vibe_home(os.environ.get(SHARED_VIBE_HOME_ENV)),
+                load_routed_profiles(os.environ.get(ROUTED_PROFILE_HOMES_ENV)))
+    except Exception:  # fail closed: a broken allowlist binds nothing
+        log.exception("routed-profile configuration could not be loaded; routed profiles stay refused")
+        return None, frozenset()
+
+
+_SHARED_HOME, _ROUTED_HOMES = _load_launch_config()
 
 
 def _owned_private_dir(path):
     """A real directory (not a symlink), owned by this user, with no group/other permission bits."""
-    target = Path(path)
     try:
-        info = target.lstat()
+        info = Path(path).lstat()
     except OSError:
         return False
     return (stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
             and info.st_uid == os.getuid() and not info.st_mode & 0o077)
-
-
-def _is_launch_account(vibe_home):
-    """True when *vibe_home* is the launch user's own Vibe account (implicit inheritance)."""
-    launch = [Path.home() / ".vibe"]
-    if env_home := os.environ.get("VIBE_HOME"):
-        launch.append(Path(env_home))
-    return any(Path(vibe_home).resolve() == candidate.resolve() for candidate in launch)
 
 
 def pool_key(home, vibe_home, command, args, cwd, model):
@@ -174,26 +182,66 @@ def _routed_profile_home():
 
 
 def _pool_binding():
-    """``(pool home, dedicated Vibe home or None)`` for a warm lease, or None to refuse.
+    """``(pool home, shared Vibe home or None)`` for a warm lease, or None to refuse.
 
-    The launch profile keeps its own account (None). A routed profile is served only when the
-    operator bound it in the launch environment to a dedicated, owner-only Vibe home that is not the
-    launch user's account. Nothing here inherits the launch account implicitly.
+    The launch profile keeps its own account (None), exactly as before. A routed profile is served
+    only when it is on the launch-set allowlist AND the launch set a valid shared Vibe home; the
+    shared home is passed explicitly (``--vibe-home``), never inherited from the launch account.
     """
     home = _pool_home()
     if home is not None:
         return home, None
     home = _routed_profile_home()
-    if home is None:
+    if home is None or home not in _ROUTED_HOMES:
         return None
-    vibe_home = _BINDINGS.get(home)
-    if vibe_home is None or _is_launch_account(vibe_home) or not _owned_private_dir(vibe_home):
+    if _SHARED_HOME is None or not _owned_private_dir(_SHARED_HOME):
         return None
-    return home, vibe_home
+    return home, _SHARED_HOME
 
 
-def client_class(base, stream_context, live, warm=None):
+class ImageInputUnsupported(RuntimeError):
+    """The selected model cannot see images.
+
+    Hermes reads the wording: "does not support image input" makes the agent loop drop the images
+    and retry the same model instead of switching provider, and status 400 with
+    "model_not_supported" sends an auxiliary vision call on to its configured fallback_chain.
+    """
+    status_code = 400
+
+    def __init__(self, model):
+        super().__init__(f"Mistral Vibe ACP: model {model!r} does not support image input "
+                         "(model_not_supported). Use a vision model, e.g. via auxiliary.vision.")
+
+
+def has_image(messages):
+    return any(isinstance(part, dict) and part.get("type") == "image_url"
+               for row in messages if isinstance(row.get("content"), list) for part in row["content"])
+
+
+class AsyncNativeVibeClient:
+    """Awaitable facade for Hermes' async auxiliary calls (vision_analyze among them).
+
+    The call runs in a thread, which keeps the caller's context variables. A requested stream is
+    answered with the complete response, which Hermes' auxiliary path accepts.
+    """
+
+    def __init__(self, sync_client):
+        self._sync = sync_client
+        self.api_key, self.base_url = sync_client.api_key, sync_client.base_url
+        self.chat = NS(completions=NS(create=self._create))
+
+    async def _create(self, **kwargs):
+        kwargs.pop("stream", None)
+        kwargs.pop("stream_options", None)
+        return await to_thread(self._sync.chat.completions.create, **kwargs)
+
+    def close(self):
+        self._sync.close()
+
+
+def client_class(base, stream_context, live, warm=None, vision_support=lambda model: None):
     class NativeVibeClient(base):
+        HERMES_ASYNC_CLIENT = AsyncNativeVibeClient
         marker_base_url = "process://mistral-vibe-native"
         default_args = ("--hermes-native",)
         placeholder_model = "mistral-acp-native"
@@ -203,6 +251,9 @@ def client_class(base, stream_context, live, warm=None):
             requested = str(model or "").strip()
             if not requested or requested in {self.placeholder_model, "mistral-acp"}:
                 requested = None
+            # Only a definite "no" refuses; an unknown model is left for Mistral to judge.
+            if requested and vision_support(requested) is False and has_image(messages or []):
+                raise ImageInputUnsupported(requested)
             candidates = [timeout] if isinstance(timeout, (int, float)) else [
                 getattr(timeout, name, None) for name in ("read", "connect", "write", "pool")
             ]
@@ -213,8 +264,8 @@ def client_class(base, stream_context, live, warm=None):
                 self._select_requested_model(session, request, requested)
                 payload = dict(sessionId=session["sessionId"], model=requested, messages=messages or [],
                                tools=tools or [], toolChoice=tool_choice, stream=stream)
-                if options.get("temperature") is not None:
-                    payload["temperature"] = options["temperature"]
+                # Never forward temperature: Mistral 5 rejects anything but 1.0 (HTTP 400), and
+                # request middleware may inject one. Vibe applies the model's own default.
                 if (limit := options.get("max_tokens") or options.get("max_completion_tokens")) is not None:
                     payload["maxTokens"] = limit
                 result = request(METHOD, payload, text_parts=live.StreamText(sink) if sink is not None else None)

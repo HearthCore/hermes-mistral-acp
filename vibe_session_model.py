@@ -30,13 +30,37 @@ def session_model_setter(original, operation, response, invalid_request, layer):
     return set_config_option
 
 
+def offer_catalog_models():
+    """Add the account's live Mistral chat models to Vibe's defaults so they appear in the
+    session model list. A user-defined model with the same alias still wins. Fails soft."""
+    from vibe.core.config import vibe_schema
+    from vibe.core.config.models import ModelConfig
+
+    catalog = runpy.run_path(str(Path(__file__).with_name("vibe_model_catalog.py")))
+    provider = vibe_schema.DEFAULT_PROVIDERS[0]  # Mistral's own host only: never send the key elsewhere
+    vibe_schema.load_dotenv_values()
+    models = catalog["refresh"](provider.api_base, os.environ.get(provider.api_key_env_var))
+    known = {m.alias for m in vibe_schema.DEFAULT_MODELS}
+    for item in models or []:
+        if item["id"] not in known:
+            vibe_schema.DEFAULT_MODELS.append(ModelConfig(
+                name=item["id"], provider=provider.name, alias=item["id"], display_name=item["label"],
+                temperature=1.0 if item["reasoning"] else 0.2, supports_images=item["vision"]))
+
+
 def take_vibe_home(argv):
-    """Remove an operator-bound ``--vibe-home PATH`` pair from *argv* in place; return PATH or None."""
+    """Remove the launcher-supplied ``--vibe-home PATH`` pair from *argv* in place; return PATH or None.
+
+    Only the launcher passes this flag, from the operator's launch configuration. It must be
+    absolute and given at most once.
+    """
     if "--vibe-home" not in argv:
         return None
+    if argv.count("--vibe-home") > 1:
+        raise SystemExit("--vibe-home may be given only once")
     index = argv.index("--vibe-home")
-    if index + 1 >= len(argv):
-        raise SystemExit("--vibe-home needs a path")
+    if index + 1 >= len(argv) or not Path(argv[index + 1]).is_absolute():
+        raise SystemExit("--vibe-home needs an absolute path")
     path = argv[index + 1]
     del argv[index:index + 2]
     return path
@@ -51,7 +75,7 @@ def main():
         )
     if "--hermes-native" in sys.argv[1:]:
         sys.argv.remove("--hermes-native")
-    # Only the launcher's trusted binding selects an account; a bound Vibe home is set before Vibe reads it.
+    # Set VIBE_HOME explicitly before Vibe is imported or reads its config (routed profiles only).
     if (vibe_home := take_vibe_home(sys.argv)) is not None:
         os.environ["VIBE_HOME"] = vibe_home
     # Child-only overrides. The vendor CLI remains the owner of its sign-in;
@@ -77,6 +101,7 @@ def main():
         )
         install = runpy.run_path(str(Path(__file__).with_name("vibe_native_completion.py")))["install"]
         install(VibeAcpAgent)
+        offer_catalog_models()
     vibe_main()
 
 
