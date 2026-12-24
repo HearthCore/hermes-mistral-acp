@@ -43,8 +43,8 @@ def load_routed_profiles(raw):
     homes = set()
     for entry in data:
         if not isinstance(entry, str) or not Path(entry).is_absolute():
-            log.error("%s: skipping an entry that is not an absolute path", ROUTED_PROFILE_HOMES_ENV)
-            continue
+            log.error("%s contains an invalid entry; no routed profile is allowed", ROUTED_PROFILE_HOMES_ENV)
+            return frozenset()
         homes.add(hermes_home_key(entry))
     return frozenset(homes)
 
@@ -64,8 +64,11 @@ _SHARED_HOME, _ROUTED_HOMES = _load_launch_config()
 def _owned_private_dir(path):
     """A real directory (not a symlink), owned by this user, with no group/other permission bits."""
     try:
-        info = Path(path).lstat()
-    except OSError:
+        directory = Path(path)
+        if directory.resolve(strict=True) != directory:
+            return False
+        info = directory.lstat()
+    except (OSError, RuntimeError):
         return False
     return (stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
             and info.st_uid == os.getuid() and not info.st_mode & 0o077)
@@ -199,6 +202,16 @@ def _pool_binding():
     return home, _SHARED_HOME
 
 
+def bound_launcher_args(args, binding):
+    """Build the exact account selection for an authenticated local binding."""
+    if binding is None:
+        raise RuntimeError(ROUTED_REFUSAL)
+    if any(arg == "--vibe-home" or arg.startswith("--vibe-home=") for arg in args):
+        raise RuntimeError("Unexpected caller-selected Vibe home")
+    home = binding[1]
+    return tuple(args) + (("--vibe-home", home) if home else ())
+
+
 class ImageInputUnsupported(RuntimeError):
     """The selected model cannot see images.
 
@@ -279,7 +292,7 @@ def client_class(base, stream_context, live, warm=None, vision_support=lambda mo
                     raise RuntimeError(ROUTED_REFUSAL)
                 if warm is not None:
                     home, vibe_home = binding
-                    args = tuple(self._acp_args) + (('--vibe-home', vibe_home) if vibe_home else ())
+                    args = bound_launcher_args(self._acp_args, binding)
                     key = pool_key(home, vibe_home, self._acp_command, args, self._acp_cwd, requested)
                     worker_type = warm.Worker
 
