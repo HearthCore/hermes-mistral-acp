@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import contextmanager
 import json
 from contextvars import ContextVar
@@ -8,7 +9,7 @@ import unittest
 import live_stream
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from native_provider import client_class, METHOD, repair_launcher, response_from_wire
+from native_provider import ImageInputUnsupported, client_class, METHOD, repair_launcher, response_from_wire
 from vibe_native_completion import prepare_messages, prepare_tools
 
 MESSAGES = [dict(role="system", content="Hermes system"), dict(role="user", content="Please read it.")]
@@ -82,6 +83,94 @@ class NativeProviderTest(unittest.TestCase):
         assert isinstance(response, NS)
         self.assertEqual(response.choices[0].message.tool_calls[0].function.name, "read_file")
 
+    def test_inline_images_reach_vibe_on_user_messages_only(self):
+        def message(**kwargs):
+            return kwargs
+
+        parts = [dict(type="text", text="What is this?"),
+                 dict(type="image_url", image_url=dict(url="data:image/jpeg;base64,AAAA"))]
+        sent = prepare_messages([dict(role="user", content=parts)], message)[0]
+        self.assertEqual(sent["content"], "What is this?")
+        self.assertEqual(sent["images"], [dict(source=dict(kind="inline", data="AAAA"), alias="image1",
+                                               mime_type="image/jpeg")])
+        self.assertNotIn("images", prepare_messages(MESSAGES, message)[1])
+        for role in ("tool", "assistant", "system"):
+            with self.assertRaisesRegex(ValueError, "user messages only"):
+                prepare_messages([dict(role=role, content=parts)], message)
+        remote = [dict(type="image_url", image_url=dict(url="https://example.invalid/a.png"))]
+        with self.assertRaisesRegex(ValueError, "inline base64"):
+            prepare_messages([dict(role="user", content=remote)], message)
+
+    def test_model_without_vision_refuses_images_before_vibe(self):
+        sessions = []
+
+        class ACPBase:
+            @contextmanager
+            def _session(self, seconds, *, allow_file_requests):
+                sessions.append(1)
+                yield {"sessionId": "session"}, lambda method, params, **options: dict(RESULT, model=params["model"])
+
+            def _select_requested_model(self, session, request, requested):
+                pass
+
+        seen = dict(blind=False, sighted=True)
+        c = client_class(ACPBase, ContextVar("test", default=None), live_stream, vision_support=seen.get)()
+        image = [dict(role="user", content=[dict(type="image_url", image_url=dict(url="data:image/png;base64,AA"))])]
+        for stream in (False, True):
+            with self.assertRaisesRegex(ImageInputUnsupported, "does not support image input") as caught:
+                c._create_chat_completion(model="blind", messages=image, stream=stream)
+            self.assertEqual(caught.exception.status_code, 400)
+        self.assertEqual(sessions, [])
+        for model, messages in (("blind", MESSAGES), ("sighted", image), ("unlisted", image)):
+            c._create_chat_completion(model=model, messages=messages)
+        self.assertEqual(len(sessions), 3)
+
+    def test_unsupported_image_wording_is_what_hermes_reacts_to(self):
+        from agent.auxiliary_error_policy import Failure, classify_attempt, fallback_label
+        from agent.message_sanitization import _looks_like_image_content_rejection
+
+        error = ImageInputUnsupported("blind")
+        self.assertTrue(_looks_like_image_content_rejection(str(error)))
+        verdict = classify_attempt(error, "mistral-acp", model="blind")
+        self.assertEqual(fallback_label(Failure(error, verdict)), "model incompatible with route")
+
+    def test_async_auxiliary_calls_can_be_awaited(self):
+        calls = []
+
+        def create(**kwargs):
+            calls.append(kwargs)
+            return "response"
+
+        sync = NS(api_key="k", base_url="process://x", chat=NS(completions=NS(create=create)))
+        cls = client_class(object, ContextVar("test", default=None), live_stream)
+        client = cls.HERMES_ASYNC_CLIENT(sync)
+        result = asyncio.run(client.chat.completions.create(model="m", stream=True, stream_options={}))
+        self.assertEqual(result, "response")
+        self.assertEqual(calls, [dict(model="m")])
+
+    def test_temperature_never_reaches_vibe(self):
+        payloads = []
+
+        class ACPBase:
+            @contextmanager
+            def _session(self, seconds, *, allow_file_requests):
+                def send(method, params, **options):
+                    payloads.append(params)
+                    return RESULT
+                yield {"sessionId": "session"}, send
+
+            def _select_requested_model(self, session, request, requested):
+                pass
+
+        c = client_class(ACPBase, ContextVar("test", default=None), live_stream)()
+        for temperature in (0.2, 1.0, 0, None):
+            c._create_chat_completion(model="fixture", messages=MESSAGES, temperature=temperature,
+                                      max_tokens=7)
+        self.assertEqual(len(payloads), 4)
+        for payload in payloads:
+            self.assertNotIn("temperature", payload)
+            self.assertEqual(payload["maxTokens"], 7)
+
     def test_preserves_call_ids_and_usage(self):
         response = response_from_wire(RESULT, stream=True)
         assert isinstance(response, list)
@@ -140,7 +229,7 @@ class NativeProviderTest(unittest.TestCase):
         self.assertEqual(projected[3].content, numbered)
 
     def test_unsupported_multimodal_content_does_not_silently_disappear(self):
-        with self.assertRaisesRegex(ValueError, "text messages only"):
+        with self.assertRaisesRegex(ValueError, "text and inline base64 images only"):
             prepare_messages([dict(role="user", content=[dict(type="image_url")])], NS)
 
 

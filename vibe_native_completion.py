@@ -47,15 +47,31 @@ def prepare_messages(rows, message_type):
                     tool_names[call["id"]] = (call.get("function") or {}).get("name")
         elif role == "tool" and tool_names.get(row.get("tool_call_id")) == "read_file":
             content = file_result_for_model(content)
+        images = []
         if isinstance(content, list):
-            if any(not isinstance(p, dict) or p.get("type") != "text" for p in content):
-                raise ValueError("Hermes native Vibe mode currently supports text messages only")
-            content = "\n".join(p["text"] for p in content)
+            texts = []
+            for part in content:
+                kind = part.get("type") if isinstance(part, dict) else None
+                if kind == "text":
+                    texts.append(part["text"])
+                    continue
+                url = (part.get("image_url") or {}).get("url", "") if kind == "image_url" else ""
+                head, _, data = url.partition(",")
+                if not (head.startswith("data:image/") and head.endswith(";base64") and data):
+                    raise ValueError("Hermes native Vibe mode supports text and inline base64 images only")
+                # Vibe's Mistral mapper sends images on user messages only and drops them
+                # elsewhere, so refuse instead of losing the picture silently.
+                if role != "user":
+                    raise ValueError(f"Hermes native Vibe mode supports images in user messages only, not {role}")
+                images.append(dict(source=dict(kind="inline", data=data), alias=f"image{len(images) + 1}",
+                                   mime_type=head[len("data:"):-len(";base64")]))
+            content = "\n".join(texts)
         if content is not None and not isinstance(content, str):
             raise ValueError("Invalid message content")
         messages.append(message_type(
             role="system" if role == "developer" else role,
             content=content,
+            **({"images": images} if images else {}),
             name=row.get("name"),
             tool_call_id=row.get("tool_call_id"),
             tool_calls=row.get("tool_calls"),
