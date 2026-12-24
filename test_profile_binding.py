@@ -175,10 +175,24 @@ class LaunchConfigTest(unittest.TestCase):
         self.assertEqual(native.load_routed_profiles('{"/a": "/b"}'), frozenset())  # object, not list
         self.assertEqual(native.load_routed_profiles('"/a"'), frozenset())
 
-    def test_allowlist_skips_relative_entries_and_canonicalizes(self):
+    def test_allowlist_rejects_mixed_invalid_entries_and_canonicalizes_valid_paths(self):
         from hermes_constants import hermes_home_key
-        homes = native.load_routed_profiles(json.dumps(['/abs/profiles/alpha', 'rel/alpha', 7]))
-        self.assertEqual(homes, frozenset({hermes_home_key('/abs/profiles/alpha')}))
+        self.assertEqual(native.load_routed_profiles(json.dumps(['/abs/profiles/alpha', 'rel/alpha', 7])),
+                         frozenset())
+        self.assertEqual(native.load_routed_profiles(json.dumps(['/abs/profiles/alpha'])),
+                         frozenset({hermes_home_key('/abs/profiles/alpha')}))
+
+    def test_launcher_args_require_binding_and_reject_caller_selected_home(self):
+        with self.assertRaises(RuntimeError):
+            native.bound_launcher_args(('--hermes-native',), None)
+        with self.assertRaises(RuntimeError):
+            native.bound_launcher_args(('--vibe-home', '/other'), ('/p', '/v'))
+        with self.assertRaises(RuntimeError):
+            native.bound_launcher_args(('--vibe-home=/other',), ('/p', '/v'))
+        self.assertEqual(native.bound_launcher_args(('--hermes-native',), ('/p', '/v')),
+                         ('--hermes-native', '--vibe-home', '/v'))
+        self.assertEqual(native.bound_launcher_args(('--hermes-native',), ('/p', None)),
+                         ('--hermes-native',))
 
 
 class ShimVibeHomeTest(unittest.TestCase):
