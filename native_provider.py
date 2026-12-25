@@ -255,7 +255,8 @@ class AsyncNativeVibeClient:
         self._sync.close()
 
 
-def client_class(base, stream_context, live, warm=None, vision_support=lambda model: None):
+def client_class(base, stream_context, live, warm=None, vision_support=lambda model: None,
+                 proxy_generation=lambda env: None):
     class NativeVibeClient(base):
         HERMES_ASYNC_CLIENT = AsyncNativeVibeClient
         marker_base_url = "process://mistral-vibe-native"
@@ -287,7 +288,10 @@ def client_class(base, stream_context, live, warm=None, vision_support=lambda mo
                     payload["maxTokens"] = limit
                 if options.get("_hermes_proxy") is True:
                     payload["proxyStrict"] = True
-                result = request(METHOD, payload, text_parts=live.StreamText(sink) if sink is not None else None)
+                    payload["proxyGeneration"] = options.get("_hermes_proxy_generation")
+                # Proxy text is held until the raw response identity and usage are proven.
+                result = request(METHOD, payload, text_parts=live.StreamText(sink)
+                                 if sink is not None and options.get("_hermes_proxy") is not True else None)
                 if requested and result.get("model") != requested:
                     raise RuntimeError("Vibe ACP answered with a different model than requested")
                 return response_from_wire(result, stream=stream, proxy_strict=options.get("_hermes_proxy") is True)
@@ -302,9 +306,14 @@ def client_class(base, stream_context, live, warm=None, vision_support=lambda mo
                     if options.get("_hermes_proxy") is True:
                         if vibe_home is not None:
                             raise RuntimeError(ROUTED_REFUSAL)
+                        generation = proxy_generation(self._process_env())
+                        if not generation or generation != options.get("_hermes_proxy_generation"):
+                            raise RuntimeError("Proxy account generation changed")
                         launcher_args += ("--hermes-proxy-mode",)
                     args = bound_launcher_args(launcher_args, binding)
                     key = pool_key(home, vibe_home, self._acp_command, args, self._acp_cwd, requested)
+                    if options.get("_hermes_proxy") is True:
+                        key = (*key, generation)
                     worker_type = warm.Worker
 
                     def create():
@@ -333,6 +342,7 @@ def client_class(base, stream_context, live, warm=None, vision_support=lambda mo
                 finally:
                     stream_context.reset(token)
 
-            return live.LiveStream(complete, requested or self.placeholder_model, structured=True) if stream else complete(None)
+            return live.LiveStream(complete, requested or self.placeholder_model, structured=True,
+                                   bounded=options.get("_hermes_proxy") is True) if stream else complete(None)
 
     return NativeVibeClient

@@ -1,7 +1,7 @@
 """Incremental Vibe ACP deltas, with the final reply parsed by Hermes."""
 from contextlib import suppress
 from contextvars import copy_context
-from queue import Queue
+from queue import Empty, Full, Queue
 from threading import Lock, Thread
 from types import SimpleNamespace as NS
 
@@ -9,9 +9,10 @@ _END = object()
 
 
 class LiveStream:
-    def __init__(self, run, model, *, structured=False):
+    def __init__(self, run, model, *, structured=False, bounded=False):
         self._structured = structured
-        self._queue = Queue()
+        self._bounded = bounded
+        self._queue = Queue(maxsize=4 if bounded else 0)
         self._lock = Lock()
         self._closed = False
         self._cancel = None
@@ -25,7 +26,13 @@ class LiveStream:
     def _send(self, item):
         with self._lock:
             if not self._closed:
-                self._queue.put(item)
+                try:
+                    self._queue.put_nowait(item)
+                except Full:
+                    # Proxy emits at most two final chunks + END. Fail closed if its contract breaks.
+                    self._drain()
+                    self._queue.put_nowait(RuntimeError("Proxy completion output queue exceeded"))
+                    self._queue.put_nowait(_END)
 
     def _produce(self, run):
         try:
@@ -46,6 +53,8 @@ class LiveStream:
             self._send(_END)
 
     def text(self, text):
+        if self._bounded:
+            return  # no partial payload before the complete raw identity proof
         # The shared ACP bridge recognizes both XML-wrapped and bare JSON
         # tool calls. Buffer from the first possible opener; the bridge will
         # remove tool markup and emit a structured call in the final chunk.
@@ -89,13 +98,22 @@ class LiveStream:
             with suppress(OSError):
                 cancel()
 
+    def _drain(self):
+        while True:
+            try:
+                self._queue.get_nowait()
+            except Empty:
+                return
+
     def close(self):
         with self._lock:
             if self._closed:
                 return
             self._closed = True
             cancel, self._cancel = self._cancel, None
-            self._queue.put(_END)
+            if self._bounded:
+                self._drain()
+            self._queue.put_nowait(_END)
         self._abort(cancel)
 
     def __iter__(self):

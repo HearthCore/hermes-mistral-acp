@@ -69,7 +69,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def refresh(api_base, api_key, timeout=5.0, *, proof_env=None, force=False):
+def refresh(api_base, api_key, timeout=5.0, *, proof_env=None, proof_generation=None, force=False):
     """Models for `api_base`: the fresh cache, else a live fetch (cached), else a stale cache, else None."""
     if not force and (fresh := read_cache(TTL_SECONDS)) is not None:
         return fresh
@@ -87,7 +87,7 @@ def refresh(api_base, api_key, timeout=5.0, *, proof_env=None, force=False):
                 if not force:
                     _write_cache(models)
                 if proof_env is not None and exact_response:
-                    wrote = _write_proxy_catalog(proof_env, models)
+                    wrote = _write_proxy_catalog(proof_env, models, generation=proof_generation)
                     if force and not wrote:
                         _invalidate_proxy_catalog(proof_env)
                         return None
@@ -111,15 +111,10 @@ def _write_cache(models):
         pass
 
 
-def proxy_catalog_path(env):
-    """Private evidence keyed by exact local profile and effective launcher Vibe home.
-
-    This is metadata only; no token, provider secret or account content is read or copied.
-    Parent and child use the same subprocess environment and launcher home selection.
-    """
-    profile = env.get(PROFILE_ENV)
+def _effective_vibe_home(env):
+    """Match the pinned launcher's private-venv rule and Vibe's default ~/.vibe."""
     home = env.get("HOME")
-    if not profile or not home or not Path(profile).is_absolute() or not Path(home).is_absolute():
+    if not home or not Path(home).is_absolute():
         return None
     data = Path(env.get("XDG_DATA_HOME") or Path(home) / ".local/share")
     private = Path(env.get("HERMES_MISTRAL_ACP_VIBE_DIR") or data / "hermes-mistral-acp/vibe")
@@ -127,16 +122,59 @@ def proxy_catalog_path(env):
     if not vibe and os.access(private / "bin/python", os.X_OK) and (private / "home").is_dir():
         vibe = private / "home"
     vibe = Path(vibe or Path(home) / ".vibe")
-    cache = Path(env.get("XDG_CACHE_HOME") or Path(home) / ".cache")
-    if not vibe.is_absolute() or not cache.is_absolute():
+    if not vibe.is_absolute():
         return None
     try:
-        binding = json.dumps([str(Path(profile).resolve()), str(vibe.resolve())], separators=(",", ":"))
+        return vibe.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+
+
+def account_generation(env):
+    """Opaque local generation from pinned Vibe's native GLOBAL_ENV_FILE metadata only.
+
+    Never open/read/hash credential content. The child strips inherited MISTRAL_API_KEY
+    and Vibe 2.24.5's native load_dotenv_values reads VIBE_HOME/.env, with explicit env
+    taking precedence. A regular, owner-only file (or owner-owned symlink to one) is
+    the one credential source this proxy can prove; FIFO/keyring-only/unknown fail closed.
+    """
+    vibe = _effective_vibe_home(env)
+    if vibe is None:
+        return None
+    try:
+        path = vibe / ".env"
+        link = path.lstat()
+        target = path.resolve(strict=True)
+        info = target.stat()
+        if (link.st_uid != os.getuid() or info.st_uid != os.getuid()
+                or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077
+                or not (stat.S_ISREG(link.st_mode) or stat.S_ISLNK(link.st_mode))):
+            return None
+        def stamp(value):
+            return [value.st_dev, value.st_ino, value.st_size, value.st_mode,
+                    value.st_mtime_ns, value.st_ctime_ns, value.st_uid]
+        identity = json.dumps([str(vibe), str(target), stamp(link), stamp(info)], separators=(",", ":"))
+        return hashlib.sha256(identity.encode()).hexdigest()
+    except (OSError, RuntimeError):
+        return None
+
+
+def proxy_catalog_path(env):
+    """Private evidence keyed by exact local profile and effective launcher Vibe home."""
+    profile = env.get(PROFILE_ENV)
+    home = env.get("HOME")
+    vibe = _effective_vibe_home(env)
+    if not profile or not home or vibe is None or not Path(profile).is_absolute():
+        return None
+    cache = Path(env.get("XDG_CACHE_HOME") or Path(home) / ".cache")
+    if not cache.is_absolute():
+        return None
+    try:
+        binding = json.dumps([str(Path(profile).resolve()), str(vibe)], separators=(",", ":"))
     except (OSError, RuntimeError):
         return None
     identity = hashlib.sha256(binding.encode()).hexdigest()
     return cache / "hermes-mistral-acp" / "proxy-evidence" / (identity + ".json")
-
 
 def _private_dir(path):
     info = path.lstat()
@@ -147,7 +185,8 @@ def _private_dir(path):
 def read_proxy_catalog(env):
     """Recent, scoped, successful authenticated catalog observation; no network or stale fallback."""
     path = proxy_catalog_path(env)
-    if path is None:
+    generation = account_generation(env)
+    if path is None or generation is None:
         return None
     try:
         if not _private_dir(path.parent):
@@ -161,7 +200,8 @@ def read_proxy_catalog(env):
             record = json.loads(source.read(MAX_PROOF_BYTES + 1))
         age = time.time() - record["fetched_at"]
         models = record["models"]
-        if not math.isfinite(age) or not 0 <= age <= TTL_SECONDS or not isinstance(models, list):
+        if (record.get("generation") != generation or account_generation(env) != generation
+                or not math.isfinite(age) or not 0 <= age <= TTL_SECONDS or not isinstance(models, list)):
             return None
         if not models or any(not isinstance(m, dict) or not isinstance(m.get("id"), str)
                              or not m["id"] or type(m.get("vision")) is not bool for m in models):
@@ -173,10 +213,10 @@ def read_proxy_catalog(env):
         return None
 
 
-def _write_proxy_catalog(env, models):
+def _write_proxy_catalog(env, models, *, generation=None):
     """Write only from a new successful Vibe-authenticated catalog fetch, never stale cache data."""
     path = proxy_catalog_path(env)
-    if path is None:
+    if path is None or generation is None or account_generation(env) != generation:
         return
     temp = None
     try:
@@ -185,7 +225,9 @@ def _write_proxy_catalog(env, models):
             return
         with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as out:
             temp = out.name
-            json.dump({"fetched_at": time.time(), "models": models}, out, allow_nan=False)
+            json.dump({"fetched_at": time.time(), "generation": generation, "models": models}, out, allow_nan=False)
+        if account_generation(env) != generation:
+            return
         os.replace(temp, path)
         temp = None
         return True

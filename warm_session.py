@@ -6,7 +6,7 @@ from itertools import count
 import json
 import logging
 import os
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 from select import select
 from threading import BoundedSemaphore, Lock, Thread, Timer
 from time import monotonic
@@ -14,6 +14,10 @@ from time import monotonic
 _INIT = {"protocolVersion": 1, "clientCapabilities": {},
          "clientInfo": {"name": "hermes-agent", "title": "Hermes Agent", "version": "0.0.0"}}
 _EOF = object()
+_OVERFLOW = object()
+PROXY_QUEUE_EVENTS = 64
+PROXY_QUEUE_BYTES = 8 * 1024 * 1024
+PROXY_LINE_CHARS = 4 * 1024 * 1024
 log = logging.getLogger('agent.vibe_acp')
 
 
@@ -25,16 +29,28 @@ class Worker:
     def __init__(self, owner):
         self.owner = owner
         self.proc = owner._spawn()
-        self.inbox = Queue()
+        self.proxy = "--hermes-proxy-mode" in getattr(owner, "_acp_args", ())
+        self.inbox = Queue(maxsize=PROXY_QUEUE_EVENTS if self.proxy else 0)
+        self._inbox_lock = Lock()
+        self._inbox_bytes = 0
+        self._overflow = False
         self.stderr = deque(maxlen=16)
         self.ids = count(1)
         self.session = None
         self.idle_timer = None
         self.fd = self.proc.stdin.fileno()
         os.set_blocking(self.fd, False)
-        self.errors = Thread(target=self._pump, args=(self.proc.stderr, self.stderr.append), daemon=True)
+        # Proxy errors are deliberately not buffered (may carry private upstream details).
+        self.errors = Thread(target=self._discard_errors if self.proxy else self._pump,
+                             args=(self.proc.stderr,) if self.proxy else (self.proc.stderr, self.stderr.append), daemon=True)
         self.errors.start()
         Thread(target=self._read, daemon=True).start()
+
+    @staticmethod
+    def _discard_errors(pipe):
+        with pipe:
+            while pipe.read(4096):
+                pass
 
     @staticmethod
     def _pump(pipe, sink):
@@ -42,11 +58,48 @@ class Worker:
             for line in pipe:
                 sink(line.rstrip())
 
+    def _proxy_fail(self):
+        with self._inbox_lock:
+            if self._overflow:
+                return
+            self._overflow = True
+            while True:
+                try:
+                    self.inbox.get_nowait()
+                except Empty:
+                    break
+            self._inbox_bytes = 0
+            self.inbox.put_nowait(_OVERFLOW)
+        self.abort()
+
+    def _proxy_enqueue(self, line):
+        size = len(line.encode("utf-8")) if isinstance(line, str) else 0
+        with self._inbox_lock:
+            if self._overflow or self._inbox_bytes + size > PROXY_QUEUE_BYTES:
+                return False
+            try:
+                self.inbox.put_nowait(line)
+            except Full:
+                return False
+            self._inbox_bytes += size
+            return True
+
     def _read(self):
+        if not self.proxy:
+            try:
+                self._pump(self.proc.stdout, self.inbox.put)
+            finally:
+                self.inbox.put(_EOF)
+            return
         try:
-            self._pump(self.proc.stdout, self.inbox.put)
+            with self.proc.stdout as pipe:
+                while line := pipe.readline(PROXY_LINE_CHARS + 1):
+                    if len(line) > PROXY_LINE_CHARS or not self._proxy_enqueue(line.rstrip()):
+                        self._proxy_fail()
+                        return
         finally:
-            self.inbox.put(_EOF)
+            if not self._overflow and not self._proxy_enqueue(_EOF):
+                self._proxy_fail()
 
     def abort(self):
         with suppress(OSError):
@@ -57,6 +110,8 @@ class Worker:
         self.proc.stdin.close()
 
     def _failed(self):
+        if getattr(self, "proxy", False):
+            return RuntimeError("Proxy ACP worker failed")
         self.errors.join(timeout=0.2)
         text = '\n'.join(self.stderr)
         return RuntimeError(self.owner.early_exit_error(text) or
@@ -86,6 +141,11 @@ class Worker:
                 line = self.inbox.get(timeout=remaining)
             except Empty:
                 break
+            if getattr(self, "proxy", False) and isinstance(line, str):
+                with self._inbox_lock:
+                    self._inbox_bytes = max(0, self._inbox_bytes - len(line.encode("utf-8")))
+            if line is _OVERFLOW:
+                raise RuntimeError("Proxy ACP response exceeded a bounded output limit")
             if line is _EOF:
                 raise self._failed()
             msg = json.loads(line)
@@ -185,7 +245,7 @@ class Pool:
                     # Detach atomically before another request can borrow the child.
                     if stream is not None:
                         good = stream.detach() and good
-                    if good and worker.proc.poll() is None:
+                    if good and not getattr(worker, "_overflow", False) and worker.proc.poll() is None:
                         self._stash(key, worker)
                     else:
                         worker.close()

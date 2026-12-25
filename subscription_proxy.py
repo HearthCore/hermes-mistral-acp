@@ -13,6 +13,10 @@ _FIELDS = frozenset({"model", "messages", "tools", "tool_choice", "stream", "str
 _END = object()
 CATALOG_REFRESH_TIMEOUT = 20
 CATALOG_RETRY_BACKOFF = 60
+PROXY_DEFAULT_OUTPUT_TOKENS = 8192
+PROXY_MAX_OUTPUT_TOKENS = 32768
+PROXY_MAX_REQUEST_BYTES = 8 * 1024 * 1024
+PROXY_MAX_RESULT_BYTES = 4 * 1024 * 1024
 
 
 def _json(value):
@@ -40,8 +44,13 @@ def _checked_request(request, models):
             or type(stream_options.get("include_usage", False)) is not bool or (stream_options and not stream)):
         raise ValueError("Unsupported stream_options")
     limits = {key: request[key] for key in ("max_tokens", "max_completion_tokens") if key in request}
-    if len(limits) > 1 or any(type(value) is not int or value <= 0 for value in limits.values()):
-        raise ValueError("Specify one positive token limit")
+    if len(limits) > 1 or any(type(value) is not int or not 1 <= value <= PROXY_MAX_OUTPUT_TOKENS
+                              for value in limits.values()):
+        raise ValueError("Specify one token limit between 1 and 32768")
+    if not limits:
+        limits = {"max_tokens": PROXY_DEFAULT_OUTPUT_TOKENS}
+    if len(_json(request)) > PROXY_MAX_REQUEST_BYTES:
+        raise ValueError("Proxy request exceeds the byte limit")
     messages = request.get("messages")
     if not isinstance(messages, list) or not messages:
         raise ValueError("messages must be a non-empty list")
@@ -163,7 +172,7 @@ def make_adapter(base, reply, granted, factory, pool_binding, catalog):
         def _scope_ok(self):
             return pool_binding() == binding
 
-        def _catalog(self):
+        def _catalog(self, *, generation=False):
             if not self._scope_ok():
                 return {}
             client = factory()
@@ -171,8 +180,12 @@ def make_adapter(base, reply, granted, factory, pool_binding, catalog):
                 env = client._process_env()
                 if env.get(catalog.PROFILE_ENV) != binding[0]:
                     return {}
+                revision = catalog.account_generation(env)
                 data = catalog.read_proxy_catalog(env) or []
-                return {item["id"]: item for item in data}
+                if catalog.account_generation(env) != revision:
+                    return {}
+                models = {item["id"]: item for item in data}
+                return (models, revision) if generation else models
             finally:
                 client.close()
 
@@ -236,15 +249,21 @@ def make_adapter(base, reply, granted, factory, pool_binding, catalog):
             if not self._scope_ok():
                 return reply(status=403, body=_json(_error("Local profile scope refused", 403)))
             try:
-                models = self._models()
-                if not models:
+                snapshot = self._catalog(generation=True)
+                if not snapshot:
+                    return reply(status=503, body=_json(_error("Fresh scoped catalog evidence unavailable", 503)))
+                catalog_models, revision = snapshot
+                models = {key: value for key, value in catalog_models.items() if key in granted}
+                if not models or not revision:
                     return reply(status=503, body=_json(_error("Fresh scoped catalog evidence unavailable", 503)))
                 args, include_usage = _checked_request(request, models)
+                args["_hermes_proxy_generation"] = revision
             except ValueError as exc:
                 return reply(status=400, body=_json(_error(str(exc), 400)))
             except Exception:
                 return reply(status=503, body=_json(_error("Scoped provider unavailable", 503)))
             model = args["model"]
+            token_limit = args.get("max_tokens", args.get("max_completion_tokens"))
             request_id = "chatcmpl-" + uuid4().hex
             created = int(time.time())
             common = {"id": request_id, "created": created, "model": model}
@@ -287,67 +306,73 @@ def make_adapter(base, reply, granted, factory, pool_binding, catalog):
                         raise RuntimeError("Native model mismatch")
                     yield item
 
-            if not args["stream"]:
-                content, reason, calls, finish, usage = [], [], None, None, None
-                try:
-                    async for item in chunks():
-                        for choice in item.choices:
-                            delta = _message(choice.delta, delta=True)
-                            if delta.get("content") is not None:
-                                content.append(delta["content"])
-                            if delta.get("reasoning_content") is not None:
-                                reason.append(delta["reasoning_content"])
-                            if delta.get("tool_calls"):
-                                calls = [{k: v for k, v in call.items() if k != "index"} for call in delta["tool_calls"]]
-                            if choice.finish_reason:
-                                finish = choice.finish_reason
-                        if item.usage is not None:
-                            usage = _usage(item.usage)
-                    if finish is None or usage is None:
-                        raise RuntimeError("Incomplete native completion")
+            # Buffered verification is intentional: no client-visible content or SSE header
+            # precedes proof of the complete native response model, usage and account generation.
+            content, reason, calls, finish, usage = [], [], None, None, None
+            frames = []
+            total_bytes = 0
+            try:
+                async for item in chunks():
+                    if len(frames) >= 8:
+                        raise RuntimeError("Native output event ceiling exceeded")
+                    choices = []
+                    for choice in item.choices:
+                        if finish is not None:
+                            raise RuntimeError("Unexpected choice after terminal native response")
+                        delta = _message(choice.delta, delta=True)
+                        if delta.get("content") is not None:
+                            content.append(delta["content"])
+                        if delta.get("reasoning_content") is not None:
+                            reason.append(delta["reasoning_content"])
+                        if delta.get("tool_calls"):
+                            calls = [{k: v for k, v in call.items() if k != "index"} for call in delta["tool_calls"]]
+                        if not frames:
+                            delta["role"] = "assistant"
+                        if choice.finish_reason:
+                            if choice.finish_reason not in ("stop", "length", "tool_calls", "content_filter"):
+                                raise RuntimeError("Unknown native finish reason")
+                            finish = choice.finish_reason
+                        choices.append({"index": 0, "delta": delta, "finish_reason": choice.finish_reason})
+                    if item.usage is not None:
+                        if usage is not None or not finish or choices:
+                            raise RuntimeError("Unexpected native usage placement")
+                        usage = _usage(item.usage)
+                        if usage["completion_tokens"] > token_limit:
+                            raise RuntimeError("Native output token limit exceeded")
+                    data = {**common, "object": "chat.completion.chunk", "choices": choices}
+                    if include_usage:
+                        data["usage"] = usage if item.usage is not None else None
+                    frame = _json(data)
+                    total_bytes += len(frame)
+                    if total_bytes > PROXY_MAX_RESULT_BYTES:
+                        raise RuntimeError("Native output byte ceiling exceeded")
+                    if choices or include_usage:
+                        frames.append(frame)
+                if finish is None or usage is None or not self._scope_ok():
+                    raise RuntimeError("Incomplete native completion")
+                if catalog.account_generation(client._process_env()) != revision:
+                    raise RuntimeError("Proxy account generation changed")
+                if not args["stream"]:
                     message = {"role": "assistant", "content": "".join(content) if content else None}
                     if reason:
                         message["reasoning_content"] = "".join(reason)
                     if calls:
                         message["tool_calls"] = calls
-                    return reply(status=200, body=_json({**common, "object": "chat.completion", "usage": usage,
-                                 "choices": [{"index": 0, "message": message, "finish_reason": finish}]}))
-                except Exception:
-                    return reply(status=502, body=_json(_error("Native completion failed", 502)))
-                finally:
-                    await close()
+                    body = _json({**common, "object": "chat.completion", "usage": usage,
+                                 "choices": [{"index": 0, "message": message, "finish_reason": finish}]})
+                    if len(body) > PROXY_MAX_RESULT_BYTES:
+                        raise RuntimeError("Native output byte ceiling exceeded")
+                    return reply(status=200, body=body)
+            except Exception:
+                return reply(status=502, body=_json(_error("Native completion failed validation", 502)))
+            finally:
+                await close()
 
             async def stream():
-                finished = accounted = False
-                sent_role = False
-                try:
-                    async for item in chunks():
-                        choices = []
-                        for choice in item.choices:
-                            delta = _message(choice.delta, delta=True)
-                            if not sent_role:
-                                delta["role"] = "assistant"
-                                sent_role = True
-                            choices.append({"index": 0, "delta": delta, "finish_reason": choice.finish_reason})
-                            finished = finished or choice.finish_reason is not None
-                        if item.usage is not None:
-                            usage = _usage(item.usage)
-                            accounted = True
-                            if not include_usage:
-                                continue
-                        else:
-                            usage = None
-                        data = {**common, "object": "chat.completion.chunk", "choices": choices}
-                        if include_usage:
-                            data["usage"] = usage
-                        yield b"data: " + _json(data) + b"\n\n"
-                    if not finished or not accounted:
-                        raise RuntimeError("Incomplete native completion")
-                    yield b"data: [DONE]\n\n"
-                except Exception:
-                    yield b"data: " + _json(_error("Native completion failed", 502)) + b"\n\n"
-                finally:
-                    await close()
+                # No native worker remains leased. Only already-verified bounded frames are delivered.
+                for frame in frames:
+                    yield b"data: " + frame + b"\n\n"
+                yield b"data: [DONE]\n\n"
 
             return reply(status=200, stream=stream(), close=close)
 

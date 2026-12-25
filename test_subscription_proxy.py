@@ -14,6 +14,10 @@ import unittest
 from unittest.mock import patch
 
 import vibe_model_catalog as catalog
+from vibe_native_completion import VerifiedProviderStream, verified_provider_client
+import warm_session
+from queue import Queue
+from threading import Lock
 
 
 @dataclass
@@ -64,6 +68,19 @@ TOOLS = [{"type": "function", "function": {"name": "inspect", "parameters": {"ty
 MODELS = [{"id": "exact", "vision": True}, {"id": "not-granted", "vision": False}]
 
 
+def account_file(env):
+    vibe = Path(env.get("VIBE_HOME") or Path(env["HOME"]) / ".vibe")
+    vibe.mkdir(parents=True, exist_ok=True)
+    path = vibe / ".env"
+    path.write_text("synthetic credential fixture; never a real credential")
+    path.chmod(0o600)
+    return path
+
+
+def write_proof(env, models=MODELS):
+    return catalog._write_proxy_catalog(env, models, generation=catalog.account_generation(env))
+
+
 def load_plugin(*, sdk=True):
     modules, registered = {}, []
     for name in ("agent", "agent.acp_client", "providers", "providers.base", "hermes_sdk"):
@@ -93,7 +110,8 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
         self.binding = (self.profile_home, None)
         ACPClient.environment = {"HOME": str(root), "XDG_CACHE_HOME": str(root / "cache")}
         self.env = {**ACPClient.environment, catalog.PROFILE_ENV: self.profile_home}
-        catalog._write_proxy_catalog(self.env, MODELS)
+        self.account = account_file(self.env)
+        write_proof(self.env)
         self.plugin, self.profile, self.modules = load_plugin()
         self.calls, self.aborts = [], []
         self.wire_model = "exact"
@@ -164,6 +182,8 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["messages"], MESSAGES)
         self.assertEqual(payload["tools"], TOOLS)
         self.assertTrue(payload["proxyStrict"])
+        self.assertEqual(payload["proxyGeneration"], catalog.account_generation(self.env))
+        self.assertEqual(payload["maxTokens"], 8192)
         self.assertEqual(len(self.calls), 1)
 
     async def test_stream_usage_done_and_stable_id(self):
@@ -180,7 +200,7 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_bad_options_scope_and_model_do_not_call_native(self):
         for fields in ({"model": "missing"}, {"model": "not-granted"}, {"temperature": 1},
-                       {"n": True}, {"provider": "foreign"}, {"response_format": {}},
+                       {"n": True}, {"max_tokens": 32769}, {"provider": "foreign"}, {"response_format": {}},
                        {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://bad.invalid/x"}}]}]},
                        {"messages": [{"role": "tool", "tool_call_id": "x", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]}):
             with self.subTest(fields=fields):
@@ -200,9 +220,9 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
     async def test_model_mismatch_stream_no_done_and_buffered_error(self):
         self.wire_model = "different"
         reply = await self.adapter.complete(self.request(stream=True))
-        chunks = [item async for item in reply.stream]
-        self.assertNotIn(b"data: [DONE]\n\n", chunks)
-        self.assertIn(b'"error"', chunks[-1])
+        self.assertEqual(reply.status, 502)
+        self.assertIsNone(reply.stream)
+        self.assertNotIn(b"Hello", reply.body)
         reply = await self.adapter.complete(self.request())
         self.assertEqual(reply.status, 502)
         self.assertNotIn(b"different", reply.body)
@@ -220,12 +240,11 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_disconnect_aborts_only_its_active_lease(self):
         self.stall = True
-        reply = await self.adapter.complete(self.request(stream=True))
-        first = await anext(reply.stream)
-        self.assertIn(b"Hello ", first)
+        task = asyncio.create_task(self.adapter.complete(self.request(stream=True)))
         self.assertTrue(await asyncio.to_thread(self.arrived.wait, 1))
-        await reply.close()
-        await reply.stream.aclose()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
         self.assertEqual(self.aborts, ["abort"])
         self.assertEqual(len(self.calls), 1)
 
@@ -249,7 +268,7 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
                 calls.append((argv, kwargs["env"]))
                 self.returncode = None
             def wait(self, timeout=None):
-                catalog._write_proxy_catalog(test.env, MODELS)
+                write_proof(test.env)
                 self.returncode = 0
                 return self.returncode
             def poll(self):
@@ -297,6 +316,17 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(killed, [True])
         self.assertEqual(self.calls, [])
 
+    async def test_account_rotation_invalidates_proof_and_warm_key(self):
+        self.assertEqual((await self.adapter.complete(self.request())).status, 200)
+        old = self.calls[-1][0]
+        self.account.write_text("new synthetic generation")
+        self.assertFalse(self.adapter.is_authenticated())
+        self.assertEqual((await self.adapter.complete(self.request())).status, 503)
+        write_proof(self.env)
+        self.assertEqual((await self.adapter.complete(self.request())).status, 200)
+        self.assertNotEqual(old, self.calls[-1][0])
+        self.assertEqual(len(self.calls), 2)
+
     async def test_old_sdk_and_routed_scope(self):
         _, provider, modules = load_plugin(sdk=False)
         with patch.dict(sys.modules, modules):
@@ -304,6 +334,78 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
         self.binding = (self.profile_home, "/shared")
         with patch.dict(sys.modules, self.modules):
             self.assertIsNone(self.profile.subscription_proxy_adapter(models=frozenset({"exact"})))
+
+
+class RawSDKProofTest(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def event(model="exact", usage=None):
+        data = NS(model=model, usage=usage, model_dump_json=lambda: '{"fixture":"raw"}')
+        return NS(data=data)
+
+    @staticmethod
+    def source(events):
+        class Stream:
+            response = NS(headers={})
+            async def __aenter__(self):
+                self.it = iter(events)
+                return self
+            async def __aexit__(self, *exc):
+                pass
+            def __aiter__(self):
+                return self
+            async def __anext__(self):
+                value = next(self.it, None)
+                if value is None:
+                    raise StopAsyncIteration
+                return value
+        return Stream()
+
+    async def test_actual_sdk_seam_disables_retry_redirect_and_verifies_usage(self):
+        usage = NS(model_fields_set={"prompt_tokens", "completion_tokens", "total_tokens"},
+                   prompt_tokens=9, completion_tokens=4, total_tokens=13)
+        seen = []
+        async def open_stream(**kwargs):
+            seen.append(kwargs)
+            return self.source([self.event(usage=usage)])
+        native = NS(chat=NS(stream_async=open_stream))
+        backend = NS(_get_client=lambda: native, _http_client=NS(follow_redirects=True))
+        proof = {"events": 0, "bytes": 0}
+        with verified_provider_client(backend, "exact", proof):
+            self.assertFalse(backend._http_client.follow_redirects)
+            async with await backend._get_client().chat.stream_async(model="exact") as stream:
+                self.assertEqual(len([event async for event in stream]), 1)
+        self.assertTrue(backend._http_client.follow_redirects)
+        self.assertIsNone(seen[0]["retries"])
+        self.assertEqual(proof["usage"], {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13})
+
+    async def test_wrong_raw_model_missing_usage_fields_and_byte_limit(self):
+        missing = NS(model_fields_set=set(), prompt_tokens=0, completion_tokens=0, total_tokens=0)
+        for event in (self.event(model="wrong"), self.event(usage=missing)):
+            with self.subTest(event=event):
+                async with VerifiedProviderStream(self.source([event]), "exact", {"events": 0, "bytes": 0}) as stream:
+                    with self.assertRaises(RuntimeError):
+                        await anext(stream)
+        with patch("vibe_native_completion.PROXY_MAX_RAW_BYTES", 1):
+            async with VerifiedProviderStream(self.source([self.event()]), "exact", {"events": 0, "bytes": 0}) as stream:
+                with self.assertRaises(RuntimeError):
+                    await anext(stream)
+
+
+class BoundedWorkerTest(unittest.TestCase):
+    def test_slow_consumer_queue_abort_wakes_reader_and_drops_partial_data(self):
+        worker = warm_session.Worker.__new__(warm_session.Worker)
+        worker.inbox = Queue(maxsize=2)
+        worker._inbox_lock, worker._inbox_bytes, worker._overflow = Lock(), 0, False
+        aborted = []
+        worker.abort = lambda: aborted.append(True)
+        self.assertTrue(worker._proxy_enqueue("first"))
+        self.assertTrue(worker._proxy_enqueue("second"))
+        self.assertFalse(worker._proxy_enqueue("third"))
+        worker._proxy_fail()
+        worker._proxy_fail()
+        self.assertEqual(aborted, [True])
+        self.assertIs(worker.inbox.get_nowait(), warm_session._OVERFLOW)
+        self.assertTrue(worker.inbox.empty())
 
 
 class CatalogEvidenceTest(unittest.TestCase):
@@ -315,31 +417,35 @@ class CatalogEvidenceTest(unittest.TestCase):
                 return "https://example.invalid/v1/models"
         with tempfile.TemporaryDirectory() as temp:
             env = {"HOME": temp, "XDG_CACHE_HOME": temp, catalog.PROFILE_ENV: str(Path(temp) / "profile")}
+            account_file(env)
+            generation = catalog.account_generation(env)
             with patch.object(catalog.urllib.request, "build_opener") as opener, patch.object(catalog, "_write_cache") as legacy:
                 opener.return_value.open.return_value = Response(json.dumps(raw).encode())
-                self.assertEqual(catalog.refresh("https://example.invalid/v1", "fixture", proof_env=env, force=True)[0]["id"], "m")
+                self.assertEqual(catalog.refresh("https://example.invalid/v1", "fixture", proof_env=env, proof_generation=catalog.account_generation(env), force=True)[0]["id"], "m")
                 self.assertEqual(catalog.read_proxy_catalog(env)[0]["id"], "m")
                 legacy.assert_not_called()
                 response = Response(json.dumps(raw).encode())
                 response.geturl = lambda: "https://other.invalid/models"
                 opener.return_value.open.return_value = response
-                self.assertIsNone(catalog.refresh("https://example.invalid/v1", "fixture", proof_env=env, force=True))
+                self.assertIsNone(catalog.refresh("https://example.invalid/v1", "fixture", proof_env=env, proof_generation=catalog.account_generation(env), force=True))
                 self.assertIsNone(catalog.read_proxy_catalog(env))
 
     def test_scoped_evidence_is_not_the_legacy_cache(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
             env = {"HOME": temp, "XDG_CACHE_HOME": str(root / "cache"), catalog.PROFILE_ENV: str(root / "profile")}
-            catalog._write_proxy_catalog(env, MODELS)
+            account_file(env)
+            write_proof(env)
             self.assertEqual(catalog.read_proxy_catalog(env), MODELS)
             self.assertIsNone(catalog.read_proxy_catalog({**env, catalog.PROFILE_ENV: str(root / "other")}))
             self.assertIsNone(catalog.read_proxy_catalog({**env, "VIBE_HOME": str(root / "other-account")}))
             path = catalog.proxy_catalog_path(env)
             with patch.object(catalog.urllib.request, "build_opener") as opener:
                 opener.return_value.open.side_effect = OSError
-                self.assertIsNone(catalog.refresh("https://example.invalid/v1", "fixture", proof_env=env, force=True))
+                self.assertIsNone(catalog.refresh("https://example.invalid/v1", "fixture", proof_env=env, proof_generation=catalog.account_generation(env), force=True))
             self.assertIsNone(catalog.read_proxy_catalog(env))
-            catalog._write_proxy_catalog(env, MODELS)
+            account_file(env)
+            write_proof(env)
             path.chmod(0o644)
             self.assertIsNone(catalog.read_proxy_catalog(env))
 

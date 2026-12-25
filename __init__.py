@@ -114,7 +114,7 @@ class _ModelCapabilities(dict):
 
 
 _client = _native.client_class(VibeTransport, _STREAM, _load_sibling('live_stream'), _load_sibling('warm_session'),
-                               vision_support=_vision_support)
+                               vision_support=_vision_support, proxy_generation=_catalog.account_generation)
 
 
 class MistralACPProfile(ProviderProfile):

@@ -1,8 +1,9 @@
 """Opt-in structured completion on the already-authenticated Vibe ACP session."""
 import asyncio
-from contextlib import aclosing
+from contextlib import aclosing, contextmanager, nullcontext
 import os
 from pathlib import Path
+from importlib.metadata import version
 import runpy
 import json
 from time import perf_counter
@@ -10,6 +11,88 @@ from uuid import uuid4
 from weakref import WeakValueDictionary
 
 METHOD = "hermes/v1/complete"
+PROXY_MAX_RAW_BYTES = 4 * 1024 * 1024
+PROXY_MAX_EVENTS = 32768
+
+
+class VerifiedProviderStream:
+    """Pinned Mistral SDK stream, verified before Vibe discards raw model/usage metadata."""
+
+    def __init__(self, source, expected, proof):
+        self.source, self.expected, self.proof = source, expected, proof
+        self.response = source.response
+        self.iterator = None
+
+    async def __aenter__(self):
+        entered = await self.source.__aenter__()
+        self.iterator = (entered if entered is not None else self.source).__aiter__()
+        return self
+
+    async def __aexit__(self, *exc):
+        return await self.source.__aexit__(*exc)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        event = await anext(self.iterator)
+        data = event.data
+        if data.model != self.expected:
+            raise RuntimeError("Native Mistral response model does not match the grant")
+        self.proof["events"] += 1
+        self.proof["bytes"] += len(data.model_dump_json().encode("utf-8"))
+        if self.proof["events"] > PROXY_MAX_EVENTS or self.proof["bytes"] > PROXY_MAX_RAW_BYTES:
+            raise RuntimeError("Native Mistral response exceeded the proxy output budget")
+        usage = data.usage
+        if usage is not None:
+            fields = usage.model_fields_set
+            names = ("prompt_tokens", "completion_tokens", "total_tokens")
+            if not set(names) <= fields:
+                raise RuntimeError("Native Mistral usage evidence is incomplete")
+            measured = {name: getattr(usage, name) for name in names}
+            if (any(type(value) is not int or value < 0 for value in measured.values())
+                    or measured["total_tokens"] != measured["prompt_tokens"] + measured["completion_tokens"]):
+                raise RuntimeError("Native Mistral usage evidence is invalid")
+            details = getattr(usage, "prompt_tokens_details", None)
+            cached = details.get("cached_tokens") if isinstance(details, dict) else getattr(details, "cached_tokens", None)
+            if type(cached) is int and 0 <= cached <= measured["prompt_tokens"]:
+                measured["cached_tokens"] = cached
+            previous = self.proof.get("usage")
+            if previous and any(measured[name] < previous[name] for name in names):
+                raise RuntimeError("Native Mistral usage evidence is contradictory")
+            self.proof["usage"] = measured
+        return event
+
+
+@contextmanager
+def verified_provider_client(backend, expected, proof):
+    """Proxy-only pinned backend guard: no redirects/retries, actual model evidence at SDK seam."""
+    original = backend._get_client
+    native = original()
+    http = backend._http_client
+    if http is None:
+        raise RuntimeError("Cannot verify native Mistral HTTP transport")
+    previous_redirects = http.follow_redirects
+    http.follow_redirects = False
+
+    class Chat:
+        async def stream_async(self, **kwargs):
+            if kwargs.get("model") != expected:
+                raise RuntimeError("Native Mistral request model does not match the grant")
+            # In mistralai 2.6.0 None overrides the configured SDK retry policy.
+            source = await native.chat.stream_async(**{**kwargs, "retries": None})
+            return VerifiedProviderStream(source, expected, proof)
+
+    class Client:
+        chat = Chat()
+
+    backend._get_client = lambda: Client()
+    try:
+        yield
+    finally:
+        backend._get_client = original
+        http.follow_redirects = previous_redirects
+
 
 
 def file_result_for_model(raw):
@@ -135,14 +218,25 @@ def install(agent_class):
         proxy_mode = os.environ.get("MISTRAL_ACP_PROXY_MODE") == "1"
         if proxy_mode != (params.get("proxyStrict") is True):
             raise InvalidRequestError("Proxy completion must use its dedicated native transport")
+        proof = {"events": 0, "bytes": 0}
         if proxy_mode:
             from vibe.core.config import vibe_schema
+            from vibe.core.llm.backend.mistral import MistralBackend, get_server_url_from_api_base
             canonical = vibe_schema.DEFAULT_PROVIDERS[0]
             catalog = runpy.run_path(str(Path(__file__).with_name("vibe_model_catalog.py")))
             models = catalog["read_proxy_catalog"](os.environ) or []
-            if (params.get("model") != model.name or model.alias != model.name
+            generation = catalog["account_generation"](os.environ)
+            if (version("mistralai") != "2.6.0" or generation is None
+                    or generation != os.environ.get("MISTRAL_ACP_PROXY_GENERATION")
+                    or generation != params.get("proxyGeneration")
+                    or params.get("model") != model.name or model.alias != model.name
                     or provider.api_base.rstrip("/") != canonical.api_base.rstrip("/")
-                    or model.name not in {item["id"] for item in models}):
+                    or model.name not in {item["id"] for item in models}
+                    or not isinstance(loop.backend, MistralBackend)
+                    or loop.backend._server_url.rstrip("/") != get_server_url_from_api_base(canonical.api_base).rstrip("/")
+                    or not os.environ.get(provider.api_key_env_var)
+                    or loop.backend._api_key != os.environ.get(provider.api_key_env_var)
+                    or params.get("stream") is not True):
                 raise InvalidRequestError("Proxy model/account catalog does not match the native runtime")
         try:
             messages = prepare_messages(params["messages"], LLMMessage)
@@ -173,27 +267,40 @@ def install(agent_class):
             if params.get("stream"):
                 result = None
                 message_id = str(uuid4())
-                async with aclosing(loop.backend.complete_streaming(**request)) as chunks:
-                    async with asyncio.timeout(idle_seconds) as watchdog:
-                        async for part in chunks:
-                            message = part.message
-                            if message.content or message.reasoning_content or message.tool_calls:
-                                watchdog.reschedule(asyncio.get_running_loop().time() + idle_seconds)
-                            if text := message.content:
-                                await self.client.session_update(session_id=session.id, update=AgentMessageChunk(
-                                    session_update="agent_message_chunk", message_id=message_id,
-                                    content=TextContentBlock(type="text", text=text),
-                                ))
-                            elif message.reasoning_content or message.tool_calls:
-                                # Forward the model's own reasoning so the client can show
-                                # progress; fall back to a keepalive when only a tool call
-                                # arrived (that still resets the stall watchdog).
-                                await self.client.session_update(session_id=session.id, update=AgentThoughtChunk(
-                                    session_update="agent_thought_chunk", message_id=message_id,
-                                    content=TextContentBlock(type="text",
-                                                             text=message.reasoning_content or "inference in progress"),
-                                ))
-                            result = part if result is None else result + part
+                guard = verified_provider_client(loop.backend, model.name, proof) if proxy_mode else nullcontext()
+                heartbeat = 0.0
+                with guard:
+                    async with aclosing(loop.backend.complete_streaming(**request)) as chunks:
+                        async with asyncio.timeout(idle_seconds) as watchdog:
+                            async for part in chunks:
+                                message = part.message
+                                if message.content or message.reasoning_content or message.tool_calls:
+                                    watchdog.reschedule(asyncio.get_running_loop().time() + idle_seconds)
+                                if proxy_mode:
+                                    # No model-bearing output crosses ACP before all raw SDK
+                                    # identity and usage checks complete; only fixed progress.
+                                    now = perf_counter()
+                                    if now - heartbeat >= 5:
+                                        heartbeat = now
+                                        await self.client.session_update(session_id=session.id, update=AgentThoughtChunk(
+                                            session_update="agent_thought_chunk", message_id=message_id,
+                                            content=TextContentBlock(type="text", text="inference in progress"),
+                                        ))
+                                elif text := message.content:
+                                    await self.client.session_update(session_id=session.id, update=AgentMessageChunk(
+                                        session_update="agent_message_chunk", message_id=message_id,
+                                        content=TextContentBlock(type="text", text=text),
+                                    ))
+                                elif message.reasoning_content or message.tool_calls:
+                                    # Forward the model's own reasoning so the client can show
+                                    # progress; fall back to a keepalive when only a tool call
+                                    # arrived (that still resets the stall watchdog).
+                                    await self.client.session_update(session_id=session.id, update=AgentThoughtChunk(
+                                        session_update="agent_thought_chunk", message_id=message_id,
+                                        content=TextContentBlock(type="text",
+                                                                 text=message.reasoning_content or "inference in progress"),
+                                    ))
+                                result = part if result is None else result + part
             else:
                 async with asyncio.timeout(idle_seconds):
                     result = await loop.backend.complete(**request)
@@ -201,9 +308,13 @@ def install(agent_class):
             raise InvalidRequestError("Mistral Vibe sent no completion progress for 35 seconds") from exc
         if result is None or result.usage is None:
             raise InvalidRequestError("Vibe backend returned no accounted completion")
+        if proxy_mode:
+            if (not proof.get("usage") or proof["usage"]["completion_tokens"] > params["maxTokens"]
+                    or catalog["account_generation"](os.environ) != generation):
+                raise InvalidRequestError("Proxy completion lacks verified current account/usage evidence")
         loop._update_stats(usage=result.usage, time_seconds=perf_counter() - started)
         reply = result.message.model_dump(include={"content", "reasoning_content", "tool_calls"}, exclude_none=True)
-        return dict(message=reply, model=model.alias, usage=result.usage.model_dump(),
+        return dict(message=reply, model=model.alias, usage=proof["usage"] if proxy_mode else result.usage.model_dump(),
                     finishReason=result.stop.reason if result.stop else None)
 
     async def reject_prompt(self, *args, **kwargs):
