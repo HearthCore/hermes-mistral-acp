@@ -30,7 +30,7 @@ def session_model_setter(original, operation, response, invalid_request, layer):
     return set_config_option
 
 
-def offer_catalog_models():
+def offer_catalog_models(*, proof_only=False, proxy_mode=False):
     """Add the account's live Mistral chat models to Vibe's defaults so they appear in the
     session model list. A user-defined model with the same alias still wins. Fails soft."""
     from vibe.core.config import vibe_schema
@@ -39,7 +39,15 @@ def offer_catalog_models():
     catalog = runpy.run_path(str(Path(__file__).with_name("vibe_model_catalog.py")))
     provider = vibe_schema.DEFAULT_PROVIDERS[0]  # Mistral's own host only: never send the key elsewhere
     vibe_schema.load_dotenv_values()
-    models = catalog["refresh"](provider.api_base, os.environ.get(provider.api_key_env_var))
+    if proxy_mode:
+        models = catalog["read_proxy_catalog"](os.environ)
+        if not models:
+            raise SystemExit("No fresh scoped Mistral catalog evidence was recorded")
+    else:
+        models = catalog["refresh"](provider.api_base, os.environ.get(provider.api_key_env_var),
+                                    proof_env=os.environ, force=proof_only)
+    if proof_only:
+        return bool(models and catalog["read_proxy_catalog"](os.environ))
     known = {m.alias for m in vibe_schema.DEFAULT_MODELS}
     for item in models or []:
         if item["id"] not in known:
@@ -75,6 +83,11 @@ def main():
         )
     if "--hermes-native" in sys.argv[1:]:
         sys.argv.remove("--hermes-native")
+    proxy_mode = "--hermes-proxy-mode" in sys.argv[1:]
+    os.environ.pop("MISTRAL_ACP_PROXY_MODE", None)
+    if proxy_mode:
+        sys.argv.remove("--hermes-proxy-mode")
+        os.environ["MISTRAL_ACP_PROXY_MODE"] = "1"
     # Set VIBE_HOME explicitly before Vibe is imported or reads its config (routed profiles only).
     if (vibe_home := take_vibe_home(sys.argv)) is not None:
         os.environ["VIBE_HOME"] = vibe_home
@@ -86,6 +99,11 @@ def main():
     os.environ["VIBE_ENABLE_CONNECTORS"] = "false"
     os.environ["VIBE_DEFAULT_AGENT"] = "ask"
     os.environ["VIBE_DISABLED_TOOLS"] = '["*"]'
+    if "--hermes-proxy-catalog" in sys.argv[1:]:
+        if not offer_catalog_models(proof_only=True):
+            raise SystemExit("No fresh scoped Mistral catalog evidence was recorded")
+        print("Fresh scoped Mistral catalog evidence recorded")
+        return
     from vibe.acp.entrypoint import main as vibe_main
 
     if not any(flag in sys.argv[1:] for flag in ("--setup", "--help", "-h", "--version", "-v")):
@@ -101,7 +119,7 @@ def main():
         )
         install = runpy.run_path(str(Path(__file__).with_name("vibe_native_completion.py")))["install"]
         install(VibeAcpAgent)
-        offer_catalog_models()
+        offer_catalog_models(proxy_mode=proxy_mode)
     vibe_main()
 
 

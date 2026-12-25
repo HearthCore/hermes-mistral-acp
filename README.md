@@ -69,6 +69,35 @@ Limitations:
 - Only the warm, structured path is bound. The one-shot path has no binding and stays unavailable to routed profiles.
 - Unit tests cover the decision logic and the shim argument handling; live inference was not exercised for this change.
 
+## Hermes Subscription Proxy (optional)
+
+Requires the native Hermes `hermes_sdk.subscription_proxy` provider extension. On Hermes versions without this SDK contract the provider continues working through the regular ACP path and the proxy capability is unavailable. This is a separate, explicitly enabled, model-only transport; it does not start a Hermes or Vibe agent loop, execute caller tools, copy credentials, or add another OAuth account.
+
+Configure the **canonical provider ID** in the exact local profile selected for the proxy. Use only canonical model IDs actually offered by this Vibe account:
+
+```yaml
+providers:
+  mistral-acp:
+    subscription_proxy:
+      enabled: true
+      models:
+        - mistral-5-flash
+```
+
+Start the native Hermes proxy for that provider, using the existing proxy bearer and host configuration:
+
+```sh
+hermes proxy start --provider mistral-acp
+```
+
+The proxy's `/v1/models` lists only authorized exact model IDs from a fresh native Vibe-authenticated catalog, intersected with the operator's grant. Its cache is separate from the provider's legacy offline picker cache and scoped to the local launch profile and actual Vibe home. A successful authenticated catalog fetch is recent evidence, not proof of subscription billing or guaranteed future access. The proxy host refreshes missing/expired metadata at startup or on authorized discovery/completion, using the pinned launcher in catalog-only mode (one canonical `/models` GET; no inference). Evidence expires after ten minutes; fresh evidence causes no refresh. Concurrent refreshes share one attempt, failed attempts back off for 60 seconds, and a refresh is bounded to 20 seconds. An unavailable or stale catalog fails closed instead of falling back. No background inference, keep-alive or separate credential storage is introduced. Existing Vibe sign-in remains untouched.
+
+The endpoint supports `POST /v1/chat/completions`, both buffered and OpenAI SSE responses. The underlying single native stream carries only one completion and is cancelled if the client disconnects. Accepted fields are `model`, `messages`, structured function `tools` and `tool_choice`, `stream`, `stream_options.include_usage`, one positive `max_tokens` or `max_completion_tokens`, and `n=1`. Text, structured tool call/result IDs and inline base64 user images on verified vision models are supported; remote image URLs, images in tool messages, alternate routes, generation/response-format options (including client-set temperature), multiple choices and `/v1/responses` are not. Unsupported requests fail explicitly rather than silently dropping fields or falling back to another model. The exact runtime model name must equal the granted canonical ID and use the standard Mistral endpoint. Unknown usage is omitted rather than invented; provider failures are sanitized and interrupted SSE does not yield a successful `[DONE]` marker.
+
+The proxy initially supports only its own **local launch profile**. Ordinary, operator-allowlisted routed ACP profiles still work exactly as before. The proxy cannot accept a caller-selected profile, account, endpoint, launcher, workspace, or fallback. Its warm native workers are separated from ordinary provider workers. Do not expose the port beyond the native Hermes proxy's intended access-control boundary. No billing/free-tier assumption is made; explicitly verify actual route, account eligibility and cost before a live completion test.
+
+Rollback: remove `subscription_proxy.enabled` or the explicit provider grant and stop the native proxy using Hermes's normal operation. Existing ACP provider behavior is unaffected. No changes to the pinned Vibe version or to its saved sign-in are required.
+
 ## Development
 
 This provider builds on Hermes's shared `ACPClient`. Run `PYTHONPATH=/path/to/hermes-agent python3 -m unittest discover -p 'test_*.py'` and `hermes plugins validate "$PWD" --install-deps`. Compatibility with Vibe is pinned because the subprocess shim uses its Python runtime internals.

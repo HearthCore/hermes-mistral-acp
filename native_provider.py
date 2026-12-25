@@ -114,7 +114,7 @@ def stable_command_key(command):
     return str(command)
 
 
-def response_from_wire(result, *, stream):
+def response_from_wire(result, *, stream, proxy_strict=False):
     if not isinstance(result, dict) or not isinstance(result.get("message"), dict):
         raise RuntimeError("Vibe returned an invalid structured completion")
     message = result["message"]
@@ -127,11 +127,14 @@ def response_from_wire(result, *, stream):
         calls.append(NS(id=call_id, call_id=call_id, type="function",
                         function=NS(name=name, arguments=args)))
     finish = result.get("finishReason")
-    finish = "tool_calls" if calls else "length" if finish in {"length", "max_tokens"} else "stop"
+    if proxy_strict and not calls and finish not in {"stop", "length", "max_tokens", "content_filter"}:
+        raise RuntimeError("Vibe returned an unknown native finish reason")
+    finish = ("tool_calls" if calls else "length" if finish in {"length", "max_tokens"}
+              else "content_filter" if proxy_strict and finish == "content_filter" else "stop")
     raw_usage = result["usage"]
     usage = NS(prompt_tokens=raw_usage["prompt_tokens"], completion_tokens=raw_usage["completion_tokens"],
                total_tokens=raw_usage["prompt_tokens"] + raw_usage["completion_tokens"],
-               prompt_tokens_details=NS(cached_tokens=raw_usage.get("cached_tokens", 0)))
+               prompt_tokens_details=NS(cached_tokens=raw_usage.get("cached_tokens", None if proxy_strict else 0)))
     model = result["model"]
     answer = NS(content=message.get("content"), reasoning_content=message.get("reasoning_content"),
                 reasoning=message.get("reasoning_content"), reasoning_details=None, tool_calls=calls or None)
@@ -265,7 +268,8 @@ def client_class(base, stream_context, live, warm=None, vision_support=lambda mo
             if not requested or requested in {self.placeholder_model, "mistral-acp"}:
                 requested = None
             # Only a definite "no" refuses; an unknown model is left for Mistral to judge.
-            if requested and vision_support(requested) is False and has_image(messages or []):
+            if (not options.get("_hermes_proxy") and requested and vision_support(requested) is False
+                    and has_image(messages or [])):
                 raise ImageInputUnsupported(requested)
             candidates = [timeout] if isinstance(timeout, (int, float)) else [
                 getattr(timeout, name, None) for name in ("read", "connect", "write", "pool")
@@ -281,10 +285,12 @@ def client_class(base, stream_context, live, warm=None, vision_support=lambda mo
                 # request middleware may inject one. Vibe applies the model's own default.
                 if (limit := options.get("max_tokens") or options.get("max_completion_tokens")) is not None:
                     payload["maxTokens"] = limit
+                if options.get("_hermes_proxy") is True:
+                    payload["proxyStrict"] = True
                 result = request(METHOD, payload, text_parts=live.StreamText(sink) if sink is not None else None)
                 if requested and result.get("model") != requested:
                     raise RuntimeError("Vibe ACP answered with a different model than requested")
-                return response_from_wire(result, stream=stream)
+                return response_from_wire(result, stream=stream, proxy_strict=options.get("_hermes_proxy") is True)
 
             def complete(sink):
                 binding = _pool_binding() if warm is not None else None
@@ -292,7 +298,12 @@ def client_class(base, stream_context, live, warm=None, vision_support=lambda mo
                     raise RuntimeError(ROUTED_REFUSAL)
                 if warm is not None:
                     home, vibe_home = binding
-                    args = bound_launcher_args(self._acp_args, binding)
+                    launcher_args = tuple(self._acp_args)
+                    if options.get("_hermes_proxy") is True:
+                        if vibe_home is not None:
+                            raise RuntimeError(ROUTED_REFUSAL)
+                        launcher_args += ("--hermes-proxy-mode",)
+                    args = bound_launcher_args(launcher_args, binding)
                     key = pool_key(home, vibe_home, self._acp_command, args, self._acp_cwd, requested)
                     worker_type = warm.Worker
 

@@ -4,7 +4,10 @@ The child fetches `GET /v1/models` with Vibe's own sign-in, keeps the chat model
 call tools, and caches them here. Hermes reads the cache (no credentials) for the picker and
 context windows. Pure stdlib: it runs in both Python environments.
 """
+import hashlib
 import json
+import math
+import stat
 import os
 from pathlib import Path
 import tempfile
@@ -12,6 +15,8 @@ import time
 import urllib.request
 
 TTL_SECONDS = 600.0
+PROFILE_ENV = "MISTRAL_ACP_CATALOG_PROFILE"
+MAX_PROOF_BYTES = 1024 * 1024
 EXCLUDED_CAPABILITIES = ("audio", "ocr", "embedding", "moderation", "classification")
 
 
@@ -59,23 +64,40 @@ def read_cache(max_age=None):
     return models
 
 
-def refresh(api_base, api_key, timeout=5.0):
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def refresh(api_base, api_key, timeout=5.0, *, proof_env=None, force=False):
     """Models for `api_base`: the fresh cache, else a live fetch (cached), else a stale cache, else None."""
-    if (fresh := read_cache(TTL_SECONDS)) is not None:
+    if not force and (fresh := read_cache(TTL_SECONDS)) is not None:
         return fresh
     if api_key:
         try:
             request = urllib.request.Request(api_base.rstrip("/") + "/models", headers={
                 "Authorization": f"Bearer {api_key}", "Accept": "application/json",
                 "User-Agent": "hermes-mistral-acp"})
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            # The explicit proxy refresh never follows redirects with the Vibe credential.
+            open_request = urllib.request.build_opener(_NoRedirect()).open if force else urllib.request.urlopen
+            with open_request(request, timeout=timeout) as response:
                 models = select_chat_models(json.load(response).get("data"))
+                exact_response = response.geturl() == request.full_url and response.status == 200
             if models:
-                _write_cache(models)
-                return models
+                if not force:
+                    _write_cache(models)
+                if proof_env is not None and exact_response:
+                    wrote = _write_proxy_catalog(proof_env, models)
+                    if force and not wrote:
+                        _invalidate_proxy_catalog(proof_env)
+                        return None
+                if not force or (proof_env is not None and exact_response):
+                    return models
         except (OSError, ValueError, AttributeError):
             pass
-    return read_cache()
+    if force and proof_env is not None:
+        _invalidate_proxy_catalog(proof_env)
+    return None if force else read_cache()
 
 
 def _write_cache(models):
@@ -87,3 +109,101 @@ def _write_cache(models):
         os.replace(tmp.name, path)
     except OSError:
         pass
+
+
+def proxy_catalog_path(env):
+    """Private evidence keyed by exact local profile and effective launcher Vibe home.
+
+    This is metadata only; no token, provider secret or account content is read or copied.
+    Parent and child use the same subprocess environment and launcher home selection.
+    """
+    profile = env.get(PROFILE_ENV)
+    home = env.get("HOME")
+    if not profile or not home or not Path(profile).is_absolute() or not Path(home).is_absolute():
+        return None
+    data = Path(env.get("XDG_DATA_HOME") or Path(home) / ".local/share")
+    private = Path(env.get("HERMES_MISTRAL_ACP_VIBE_DIR") or data / "hermes-mistral-acp/vibe")
+    vibe = env.get("VIBE_HOME")
+    if not vibe and os.access(private / "bin/python", os.X_OK) and (private / "home").is_dir():
+        vibe = private / "home"
+    vibe = Path(vibe or Path(home) / ".vibe")
+    cache = Path(env.get("XDG_CACHE_HOME") or Path(home) / ".cache")
+    if not vibe.is_absolute() or not cache.is_absolute():
+        return None
+    try:
+        binding = json.dumps([str(Path(profile).resolve()), str(vibe.resolve())], separators=(",", ":"))
+    except (OSError, RuntimeError):
+        return None
+    identity = hashlib.sha256(binding.encode()).hexdigest()
+    return cache / "hermes-mistral-acp" / "proxy-evidence" / (identity + ".json")
+
+
+def _private_dir(path):
+    info = path.lstat()
+    return (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+            and not info.st_mode & 0o077 and path.resolve() == path)
+
+
+def read_proxy_catalog(env):
+    """Recent, scoped, successful authenticated catalog observation; no network or stale fallback."""
+    path = proxy_catalog_path(env)
+    if path is None:
+        return None
+    try:
+        if not _private_dir(path.parent):
+            return None
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "r") as source:
+            info = os.fstat(source.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_size > MAX_PROOF_BYTES):
+                return None
+            record = json.loads(source.read(MAX_PROOF_BYTES + 1))
+        age = time.time() - record["fetched_at"]
+        models = record["models"]
+        if not math.isfinite(age) or not 0 <= age <= TTL_SECONDS or not isinstance(models, list):
+            return None
+        if not models or any(not isinstance(m, dict) or not isinstance(m.get("id"), str)
+                             or not m["id"] or type(m.get("vision")) is not bool for m in models):
+            return None
+        if len({m["id"] for m in models}) != len(models):
+            return None
+        return models
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return None
+
+
+def _write_proxy_catalog(env, models):
+    """Write only from a new successful Vibe-authenticated catalog fetch, never stale cache data."""
+    path = proxy_catalog_path(env)
+    if path is None:
+        return
+    temp = None
+    try:
+        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if not _private_dir(path.parent):
+            return
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as out:
+            temp = out.name
+            json.dump({"fetched_at": time.time(), "models": models}, out, allow_nan=False)
+        os.replace(temp, path)
+        temp = None
+        return True
+    except (OSError, ValueError, TypeError, RuntimeError):
+        pass
+    finally:
+        if temp is not None:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+
+
+def _invalidate_proxy_catalog(env):
+    path = proxy_catalog_path(env)
+    if path is not None:
+        try:
+            if _private_dir(path.parent):
+                path.unlink(missing_ok=True)
+        except (OSError, RuntimeError):
+            pass

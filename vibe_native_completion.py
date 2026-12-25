@@ -1,6 +1,9 @@
 """Opt-in structured completion on the already-authenticated Vibe ACP session."""
 import asyncio
 from contextlib import aclosing
+import os
+from pathlib import Path
+import runpy
 import json
 from time import perf_counter
 from uuid import uuid4
@@ -129,6 +132,18 @@ def install(agent_class):
         provider = loop.config.get_provider_for_model(model)
         if provider.name != "mistral" or provider.api_key_env_var != DEFAULT_MISTRAL_API_ENV_KEY:
             raise InvalidRequestError("Hermes native completion requires Vibe's standard Mistral sign-in")
+        proxy_mode = os.environ.get("MISTRAL_ACP_PROXY_MODE") == "1"
+        if proxy_mode != (params.get("proxyStrict") is True):
+            raise InvalidRequestError("Proxy completion must use its dedicated native transport")
+        if proxy_mode:
+            from vibe.core.config import vibe_schema
+            canonical = vibe_schema.DEFAULT_PROVIDERS[0]
+            catalog = runpy.run_path(str(Path(__file__).with_name("vibe_model_catalog.py")))
+            models = catalog["read_proxy_catalog"](os.environ) or []
+            if (params.get("model") != model.name or model.alias != model.name
+                    or provider.api_base.rstrip("/") != canonical.api_base.rstrip("/")
+                    or model.name not in {item["id"] for item in models}):
+                raise InvalidRequestError("Proxy model/account catalog does not match the native runtime")
         try:
             messages = prepare_messages(params["messages"], LLMMessage)
             tools = prepare_tools(params.get("tools") or [], AvailableTool)
