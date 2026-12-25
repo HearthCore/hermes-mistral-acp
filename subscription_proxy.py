@@ -9,7 +9,7 @@ from uuid import uuid4
 
 
 _FIELDS = frozenset({"model", "messages", "tools", "tool_choice", "stream", "stream_options",
-                     "max_tokens", "max_completion_tokens", "n"})
+                     "max_tokens", "max_completion_tokens", "n", "temperature"})
 _END = object()
 CATALOG_REFRESH_TIMEOUT = 20
 CATALOG_RETRY_BACKOFF = 60
@@ -31,6 +31,12 @@ def _error(message, code):
 def _checked_request(request, models):
     if not isinstance(request, dict) or set(request) - _FIELDS:
         raise ValueError("Unsupported Chat Completions parameter")
+    # Match the ordinary ACP adapter: accept a valid OpenAI temperature,
+    # but retain Vibe/Mistral provider-default sampling (never forward it).
+    if "temperature" in request:
+        temperature = request["temperature"]
+        if type(temperature) not in (int, float) or not 0 <= temperature <= 2:
+            raise ValueError("temperature must be a finite number between 0 and 2")
     model = request.get("model")
     if not isinstance(model, str) or model not in models:
         raise ValueError("Model is not in the exact authorized catalog")

@@ -199,8 +199,24 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 1)
         await reply.close()
 
+    async def test_valid_temperature_uses_native_provider_default(self):
+        for temperature in (0, 0.7, 2):
+            with self.subTest(temperature=temperature):
+                reply = await self.adapter.complete(self.request(temperature=temperature))
+                self.assertEqual(reply.status, 200)
+                self.assertNotIn("temperature", self.calls[-1][2])
+                self.assertEqual(self.calls[-1][2]["maxTokens"], 8192)
+        self.assertEqual(len(self.calls), 3)
+
+    async def test_invalid_temperature_rejected_before_native(self):
+        for temperature in (True, False, None, "0", -0.1, 2.1, float("nan"), float("inf"), float("-inf")):
+            with self.subTest(temperature=temperature):
+                reply = await self.adapter.complete(self.request(temperature=temperature))
+                self.assertEqual(reply.status, 400)
+        self.assertEqual(self.calls, [])
+
     async def test_bad_options_scope_and_model_do_not_call_native(self):
-        for fields in ({"model": "missing"}, {"model": "not-granted"}, {"temperature": 1},
+        for fields in ({"model": "missing"}, {"model": "not-granted"}, {"top_p": 1},
                        {"n": True}, {"max_tokens": 32769}, {"provider": "foreign"}, {"response_format": {}},
                        {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://bad.invalid/x"}}]}]},
                        {"messages": [{"role": "tool", "tool_call_id": "x", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]}):
