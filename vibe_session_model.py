@@ -39,14 +39,15 @@ def offer_catalog_models(*, proof_only=False, proxy_mode=False, startup_generati
     catalog = runpy.run_path(str(Path(__file__).with_name("vibe_model_catalog.py")))
     provider = vibe_schema.DEFAULT_PROVIDERS[0]  # Mistral's own host only: never send the key elsewhere
     generation = startup_generation
-    if catalog["account_generation"](os.environ) != generation:
+    bind_proxy_proof = proxy_mode or proof_only
+    if bind_proxy_proof and catalog["account_generation"](os.environ) != generation:
         generation = None
     # The caller strips inherited MISTRAL_API_KEY before entering this launcher.
     # Bind evidence to a generation observed before native credential loading.
     vibe_schema.load_dotenv_values()
-    if catalog["account_generation"](os.environ) != generation:
+    if bind_proxy_proof and catalog["account_generation"](os.environ) != generation:
         generation = None
-    if (proxy_mode or proof_only) and (generation is None or not catalog["native_static_key_matches"](
+    if bind_proxy_proof and (generation is None or not catalog["native_static_key_matches"](
             os.environ, vibe_schema.dotenv_values, generation, provider.api_key_env_var)):
         raise SystemExit("Native static Mistral credential source could not be verified")
     if proxy_mode:
@@ -113,8 +114,9 @@ def main():
     os.environ["VIBE_DEFAULT_AGENT"] = "ask"
     os.environ["VIBE_DISABLED_TOOLS"] = '["*"]'
     catalog = runpy.run_path(str(Path(__file__).with_name("vibe_model_catalog.py")))
-    generation = catalog["account_generation"](os.environ)
-    if "--hermes-proxy-catalog" in sys.argv[1:]:
+    proof_only = "--hermes-proxy-catalog" in sys.argv[1:]
+    generation = catalog["account_generation"](os.environ) if proxy_mode or proof_only else None
+    if proof_only:
         if generation is None or not offer_catalog_models(proof_only=True, startup_generation=generation):
             raise SystemExit("No fresh scoped Mistral catalog evidence was recorded")
         print("Fresh scoped Mistral catalog evidence recorded")

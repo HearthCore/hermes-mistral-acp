@@ -496,6 +496,48 @@ class CatalogEvidenceTest(unittest.TestCase):
                 return values
             self.assertFalse(catalog.native_static_key_matches(env, rotating_parser, generation, "MISTRAL_API_KEY"))
 
+    def test_native_loader_proves_static_eligibility_before_catalog_request(self):
+        import vibe_session_model as launcher
+        from dotenv import dotenv_values
+        with tempfile.TemporaryDirectory() as temp:
+            env, link, target = self._shared(Path(temp).resolve())
+            env.pop("MISTRAL_API_KEY")
+            def native_load():
+                for key, value in dotenv_values(link).items():
+                    if value and not os.environ.get(key):
+                        os.environ[key] = value
+            provider = NS(api_base="https://example.invalid/v1", api_key_env_var="MISTRAL_API_KEY")
+            schema = NS(DEFAULT_PROVIDERS=[provider], DEFAULT_MODELS=[],
+                        load_dotenv_values=native_load, dotenv_values=dotenv_values)
+            config = ModuleType("vibe.core.config")
+            config.vibe_schema = schema
+            model_module = ModuleType("vibe.core.config.models")
+            model_module.ModelConfig = NS
+            modules = {"vibe": ModuleType("vibe"), "vibe.core": ModuleType("vibe.core"),
+                       "vibe.core.config": config, "vibe.core.config.models": model_module}
+            proof = {"account_generation": catalog.account_generation,
+                     "native_static_key_matches": catalog.native_static_key_matches}
+            from unittest.mock import Mock
+            proof["refresh"] = Mock(return_value=MODELS)
+            proof["read_proxy_catalog"] = Mock(return_value=MODELS)
+            with patch.dict(sys.modules, modules), patch.object(launcher.runpy, "run_path", return_value=proof):
+                with patch.dict(os.environ, env, clear=True):
+                    self.assertTrue(launcher.offer_catalog_models(
+                        proof_only=True, startup_generation=catalog.account_generation(env)))
+                    self.assertTrue(proof["refresh"].called)
+                proof["refresh"].reset_mock()
+                target.write_text("MISTRAL_API_KEY=${OTHER_TOKEN}\n")
+                with patch.dict(os.environ, {**env, "OTHER_TOKEN": "synthetic-fixture"}, clear=True):
+                    with self.assertRaises(SystemExit):
+                        launcher.offer_catalog_models(proof_only=True, startup_generation=catalog.account_generation(env))
+                    proof["refresh"].assert_not_called()
+                proof["account_generation"] = Mock(side_effect=AssertionError("ordinary ACP queried proof"))
+                proof["refresh"].return_value = []
+                with patch.dict(os.environ, {**env, "OTHER_TOKEN": "synthetic-fixture"}, clear=True):
+                    launcher.offer_catalog_models()
+                    proof["account_generation"].assert_not_called()
+                    self.assertIsNone(proof["refresh"].call_args.kwargs["proof_env"])
+
     def test_explicit_metadata_refresh_stamps_only_exact_success(self):
         raw = {"data": [{"id": "m", "name": "m", "capabilities": {"completion_chat": True, "function_calling": True}}]}
         class Response(BytesIO):
