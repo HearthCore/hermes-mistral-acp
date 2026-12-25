@@ -130,33 +130,120 @@ def _effective_vibe_home(env):
         return None
 
 
-def account_generation(env):
-    """Opaque local generation from pinned Vibe's native GLOBAL_ENV_FILE metadata only.
+def _stamp(value):
+    return [value.st_dev, value.st_ino, value.st_size, value.st_mode,
+            value.st_mtime_ns, value.st_ctime_ns, value.st_uid]
 
-    Never open/read/hash credential content. The child strips inherited MISTRAL_API_KEY
-    and Vibe 2.24.5's native load_dotenv_values reads VIBE_HOME/.env, with explicit env
-    taking precedence. A regular, owner-only file (or owner-owned symlink to one) is
-    the one credential source this proxy can prove; FIFO/keyring-only/unknown fail closed.
-    """
+
+def _private_shared_target(env, vibe, path, link):
+    """Only the documented private-venv home -> same HOME/.vibe/.env link."""
+    home = Path(env["HOME"])
+    data = Path(env.get("XDG_DATA_HOME") or home / ".local/share")
+    private = Path(env.get("HERMES_MISTRAL_ACP_VIBE_DIR") or data / "hermes-mistral-acp/vibe")
+    if (vibe != private / "home" or home.resolve(strict=True) != home
+            or (env.get("VIBE_HOME") and Path(env["VIBE_HOME"]) != vibe)):
+        return None
+    target = home / ".vibe" / ".env"
+    if os.readlink(path) != str(target) or target.resolve(strict=True) != target:
+        return None
+    # The supported deployment has an owned, non-writable-to-others chain,
+    # and both credential-containing directories must be private real dirs.
+    for directory in (vibe, target.parent):
+        relative = directory.relative_to(home)
+        current = home
+        for part in (None, *relative.parts):
+            if part is not None:
+                current /= part
+            info = current.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o022):
+                return None
+        if directory.lstat().st_mode & 0o077:
+            return None
+    if _stamp(path.lstat()) != _stamp(link):
+        return None
+    return target
+
+
+def _credential_snapshot(env):
+    """Open the canonical regular file only; caller owns the returned descriptor."""
     vibe = _effective_vibe_home(env)
     if vibe is None:
         return None
+    fd = None
     try:
         path = vibe / ".env"
         link = path.lstat()
-        target = path.resolve(strict=True)
-        info = target.stat()
-        if (link.st_uid != os.getuid() or info.st_uid != os.getuid()
-                or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077
-                or not (stat.S_ISREG(link.st_mode) or stat.S_ISLNK(link.st_mode))):
+        if link.st_uid != os.getuid():
             return None
-        def stamp(value):
-            return [value.st_dev, value.st_ino, value.st_size, value.st_mode,
-                    value.st_mtime_ns, value.st_ctime_ns, value.st_uid]
-        identity = json.dumps([str(vibe), str(target), stamp(link), stamp(info)], separators=(",", ":"))
-        return hashlib.sha256(identity.encode()).hexdigest()
-    except (OSError, RuntimeError):
+        if stat.S_ISLNK(link.st_mode):
+            target = _private_shared_target(env, vibe, path, link)
+            if target is None:
+                return None
+        elif stat.S_ISREG(link.st_mode):
+            target = path
+        else:
+            return None
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        info = os.fstat(fd)
+        if (info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode)
+                or info.st_mode & 0o077
+                or (stat.S_ISLNK(link.st_mode) and (stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1))
+                or _stamp(target.lstat()) != _stamp(info)
+                or _stamp(path.lstat()) != _stamp(link)):
+            return None
+        # Verify the exact documented link again after opening the target.
+        if stat.S_ISLNK(link.st_mode) and _private_shared_target(env, vibe, path, link) != target:
+            return None
+        identity = json.dumps(["native-static-v2", str(vibe), str(target), _stamp(link), _stamp(info)], separators=(",", ":"))
+        generation = hashlib.sha256(identity.encode()).hexdigest()
+        result = (generation, fd, _stamp(info))
+        fd = None
+        return result
+    except (OSError, RuntimeError, ValueError, KeyError):
         return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def account_generation(env):
+    """Opaque generation from pinned Vibe's native source metadata, not content."""
+    result = _credential_snapshot(env)
+    if result is None:
+        return None
+    generation, fd, _ = result
+    os.close(fd)
+    return generation
+
+
+def native_static_key_matches(env, parser, generation, key_name):
+    """Child-only eligibility check using Vibe's own dotenv parser, no token export.
+
+    Native load_dotenv_values remains the credential authority. Compare its
+    process value to the static parse of a race-checked, read-only descriptor.
+    Never hash, cache, print, or return credential values.
+    """
+    snapshot = _credential_snapshot(env)
+    if snapshot is None:
+        return False
+    current, fd, stamp = snapshot
+    try:
+        if current != generation or os.fstat(fd).st_size > MAX_PROOF_BYTES:
+            return False
+        with os.fdopen(os.dup(fd), "r", encoding="utf-8") as source:
+            values = parser(stream=source, interpolate=False)
+        if not isinstance(values, dict):
+            return False
+        if any(isinstance(value, str) and "${" in value for value in values.values()):
+            return False  # dynamic expansion is not a proven static source
+        key = values.get(key_name)
+        return bool(isinstance(key, str) and key and key == env.get(key_name)
+                    and _stamp(os.fstat(fd)) == stamp and account_generation(env) == generation)
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return False
+    finally:
+        os.close(fd)
 
 
 def proxy_catalog_path(env):

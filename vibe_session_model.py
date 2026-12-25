@@ -46,6 +46,9 @@ def offer_catalog_models(*, proof_only=False, proxy_mode=False, startup_generati
     vibe_schema.load_dotenv_values()
     if catalog["account_generation"](os.environ) != generation:
         generation = None
+    if (proxy_mode or proof_only) and (generation is None or not catalog["native_static_key_matches"](
+            os.environ, vibe_schema.dotenv_values, generation, provider.api_key_env_var)):
+        raise SystemExit("Native static Mistral credential source could not be verified")
     if proxy_mode:
         models = catalog["read_proxy_catalog"](os.environ)
         if not models or generation is None:
@@ -53,7 +56,8 @@ def offer_catalog_models(*, proof_only=False, proxy_mode=False, startup_generati
         os.environ["MISTRAL_ACP_PROXY_GENERATION"] = generation
     else:
         models = catalog["refresh"](provider.api_base, os.environ.get(provider.api_key_env_var),
-                                    proof_env=os.environ, proof_generation=generation, force=proof_only)
+                                    proof_env=os.environ if proof_only else None,
+                                    proof_generation=generation, force=proof_only)
     if proof_only:
         return bool(models and catalog["read_proxy_catalog"](os.environ))
     known = {m.alias for m in vibe_schema.DEFAULT_MODELS}

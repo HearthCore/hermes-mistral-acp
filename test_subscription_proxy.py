@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import importlib.util
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -409,6 +410,92 @@ class BoundedWorkerTest(unittest.TestCase):
 
 
 class CatalogEvidenceTest(unittest.TestCase):
+    def _shared(self, root):
+        home = root / "operator"
+        home.mkdir(mode=0o700)
+        vibe = home / ".vibe"
+        vibe.mkdir(mode=0o700)
+        target = vibe / ".env"
+        target.write_text("MISTRAL_API_KEY=synthetic-fixture\n")
+        target.chmod(0o600)
+        private = home / ".local/share/hermes-mistral-acp/vibe"
+        source = private / "home"
+        source.mkdir(parents=True, mode=0o700)
+        link = source / ".env"
+        link.symlink_to(target)
+        env = {"HOME": str(home), "VIBE_HOME": str(source), "XDG_CACHE_HOME": str(home / "cache"),
+               catalog.PROFILE_ENV: str(home / "profile"), "MISTRAL_API_KEY": "synthetic-fixture"}
+        return env, link, target
+
+    def test_native_shared_source_and_rotation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            env, link, target = self._shared(Path(temp).resolve())
+            generation = catalog.account_generation(env)
+            self.assertIsNotNone(generation)
+            self.assertTrue(write_proof(env))
+            self.assertEqual(catalog.read_proxy_catalog(env), MODELS)
+            target.write_text("MISTRAL_API_KEY=rotated-synthetic\n")
+            self.assertNotEqual(catalog.account_generation(env), generation)
+            self.assertIsNone(catalog.read_proxy_catalog(env))
+            link.unlink()
+            link.symlink_to(target)
+            self.assertIsNotNone(catalog.account_generation(env))
+
+    def test_shared_source_rejects_repoint_relative_chain_and_public(self):
+        with tempfile.TemporaryDirectory() as temp:
+            env, link, target = self._shared(Path(temp).resolve())
+            original = catalog.account_generation(env)
+            self.assertIsNotNone(original)
+            alias_home = link.parent.with_name("redirected-home")
+            alias_home.symlink_to(link.parent, target_is_directory=True)
+            self.assertIsNone(catalog.account_generation({**env, "VIBE_HOME": str(alias_home)}))
+            other = target.with_name("other")
+            other.write_text("synthetic foreign account")
+            other.chmod(0o600)
+            link.unlink()
+            link.symlink_to(other)
+            self.assertIsNone(catalog.account_generation(env))
+            link.unlink()
+            link.symlink_to(os.path.relpath(target, link.parent))
+            self.assertIsNone(catalog.account_generation(env))
+            link.unlink()
+            link.symlink_to(target)
+            target.unlink()
+            target.symlink_to(other)
+            self.assertIsNone(catalog.account_generation(env))
+            target.unlink()
+            target.write_text("synthetic restored")
+            target.chmod(0o644)
+            self.assertIsNone(catalog.account_generation(env))
+            target.chmod(0o600)
+            target.parent.chmod(0o755)
+            self.assertIsNone(catalog.account_generation(env))
+            target.parent.chmod(0o700)
+            link.parent.chmod(0o755)
+            self.assertIsNone(catalog.account_generation(env))
+
+    def test_native_static_eligibility_rejects_dynamic_credentials_and_race(self):
+        with tempfile.TemporaryDirectory() as temp:
+            env, _, target = self._shared(Path(temp).resolve())
+            from dotenv import dotenv_values
+            def parser(*, stream, interpolate):
+                self.assertFalse(interpolate)
+                return dotenv_values(stream=stream, interpolate=interpolate)
+            generation = catalog.account_generation(env)
+            self.assertTrue(catalog.native_static_key_matches(env, parser, generation, "MISTRAL_API_KEY"))
+            self.assertFalse(catalog.native_static_key_matches(
+                {**env, "MISTRAL_API_KEY": "wrong"}, parser, generation, "MISTRAL_API_KEY"))
+            target.write_text("MISTRAL_API_KEY=${OTHER_TOKEN}\n")
+            self.assertFalse(catalog.native_static_key_matches(
+                env, parser, catalog.account_generation(env), "MISTRAL_API_KEY"))
+            target.write_text("MISTRAL_API_KEY=synthetic-fixture\n")
+            generation = catalog.account_generation(env)
+            def rotating_parser(**kwargs):
+                values = parser(**kwargs)
+                target.write_text("MISTRAL_API_KEY=rotated-synthetic\n")
+                return values
+            self.assertFalse(catalog.native_static_key_matches(env, rotating_parser, generation, "MISTRAL_API_KEY"))
+
     def test_explicit_metadata_refresh_stamps_only_exact_success(self):
         raw = {"data": [{"id": "m", "name": "m", "capabilities": {"completion_chat": True, "function_calling": True}}]}
         class Response(BytesIO):
