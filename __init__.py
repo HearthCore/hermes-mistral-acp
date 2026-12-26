@@ -29,6 +29,20 @@ class VibeTransport(ACPClient):
                             '(or see the README for a plugin-private venv).')
     auth_required_hint = 'Sign in using the Mistral Vibe CLI: vibe --setup.'
 
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        process_env = self._process_env
+
+        def scoped_env():
+            env = dict(process_env())
+            env.pop(_catalog.PROFILE_ENV, None)
+            binding = _native._pool_binding()
+            if binding is not None and binding[1] is None:
+                env[_catalog.PROFILE_ENV] = binding[0]
+            return env
+
+        self._process_env = scoped_env
+
     def _spawn(self):
         # Also gate the inherited short-lived ACP routes (including discovery).
         # The warm pool already computes the binding before leasing a worker.
@@ -100,7 +114,7 @@ class _ModelCapabilities(dict):
 
 
 _client = _native.client_class(VibeTransport, _STREAM, _load_sibling('live_stream'), _load_sibling('warm_session'),
-                               vision_support=_vision_support)
+                               vision_support=_vision_support, proxy_generation=_catalog.account_generation)
 
 
 class MistralACPProfile(ProviderProfile):
@@ -121,6 +135,24 @@ class MistralACPProfile(ProviderProfile):
     def get_model_context_length(self, model):
         wanted = self.model_aliases.get(model, model)
         return next((m['context'] for m in _catalog.read_cache() or () if m['id'] == wanted), None)
+
+    def subscription_proxy_adapter(self, *, models: frozenset[str]):
+        # The extension is optional on pre-contract Hermes releases.
+        try:
+            from hermes_sdk.subscription_proxy import ProxyReply, SubscriptionProxyAdapter
+        except ImportError:
+            return None
+        binding = _native._pool_binding()
+        if binding is None or binding[1] is not None:
+            return None
+        def proxy_client():
+            # Fixed package launcher, args and local profile working directory.
+            # No ambient ACP command override or caller-supplied workspace.
+            return _client(acp_command=_client.default_command, acp_args=_client.default_args,
+                           acp_cwd=binding[0])
+        adapter = _load_sibling("subscription_proxy")
+        return adapter.make_adapter(SubscriptionProxyAdapter, ProxyReply, models,
+                                    proxy_client, _native._pool_binding, _catalog)
 
     def create_client(self, **kwargs):
         # Always use this package's scoped launcher, not an inherited launcher

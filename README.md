@@ -69,6 +69,35 @@ Limitations:
 - Only the warm, structured path is bound. The one-shot path has no binding and stays unavailable to routed profiles.
 - Unit tests cover the decision logic and the shim argument handling; live inference was not exercised for this change.
 
+## Hermes Subscription Proxy (optional)
+
+Requires the native Hermes `hermes_sdk.subscription_proxy` provider extension. On Hermes versions without this SDK contract the provider continues working through the regular ACP path and the proxy capability is unavailable. This is a separate, explicitly enabled, model-only transport; it does not start a Hermes or Vibe agent loop, execute caller tools, copy credentials, or add another OAuth account.
+
+Configure the **canonical provider ID** in the exact local profile selected for the proxy. Use only canonical model IDs actually offered by this Vibe account:
+
+```yaml
+providers:
+  mistral-acp:
+    subscription_proxy:
+      enabled: true
+      models:
+        - mistral-5-flash
+```
+
+Start the native Hermes proxy for that provider, using the existing proxy bearer and host configuration:
+
+```sh
+hermes proxy start --provider mistral-acp
+```
+
+The proxy's `/v1/models` lists only authorized exact model IDs from a fresh native Vibe-authenticated catalog, intersected with the operator's grant. Its cache is separate from the provider's legacy offline picker cache and scoped to the local launch profile, actual Vibe home and native credential-file generation. The generation uses only owner and filesystem identity/timestamps of Vibe 2.24.5's native `.env`, never the credential contents or a token hash. A shared login is supported only via the documented absolute link from the configured private Vibe venv's `home/.env` to the same operator HOME's real `.vibe/.env`, with real owner-private credential directories, owner-owned non-group/world-writable ancestry and an owner-owned single-link regular 0600 target. No arbitrary, relative, chained or repointed symlink is accepted. Rotation invalidates proof and selects a new warm-worker key. At proxy-only startup/refresh, Vibe's native dotenv parser also verifies static eligibility against the already-loaded native key; no value is persisted, returned, logged or hashed. Dynamic interpolation, missing/non-private/FIFO/keyring-only or otherwise unverifiable credentials fail closed. The ordinary provider remains unchanged. A successful authenticated catalog fetch is recent evidence, not proof of subscription billing or guaranteed future access. The proxy host refreshes missing/expired metadata at startup or on authorized discovery/completion, using the pinned launcher in catalog-only mode (one canonical `/models` GET; no inference). Evidence expires after ten minutes; fresh evidence causes no refresh. Concurrent refreshes share one attempt, failed attempts back off for 60 seconds, and a refresh is bounded to 20 seconds. An unavailable or stale catalog fails closed instead of falling back. No background inference, keep-alive or separate credential storage is introduced. Existing Vibe sign-in remains untouched.
+
+The endpoint supports `POST /v1/chat/completions`, both buffered JSON and OpenAI SSE responses. This first proxy slice intentionally buffers a bounded native response until its actual Mistral SDK response model, usage and account generation are verified; SSE is then emitted with stable IDs and `[DONE]`. It is **not live token-by-token streaming**. The underlying single native stream carries only one completion and can be cancelled while pending. Requests are bounded to 8 MiB, raw/result output to 4 MiB, raw vendor events to 32,768; omitted output limit defaults to 8,192 tokens, explicit limit is at most 32,768. Proxy ACP pipe queues and lines are bounded and abort an overflowing lease. Accepted fields are `model`, `messages`, structured function `tools` and `tool_choice`, `stream`, `stream_options.include_usage`, one positive `max_tokens` or `max_completion_tokens` within the stated limit, `n=1`, and a finite numeric `temperature` in `[0, 2]`. As in the ordinary ACP adapter, a valid temperature is intentionally not forwarded: Vibe/Mistral uses its provider-default sampling, so this field does not control generation. Invalid temperatures are rejected. Text, structured tool call/result IDs and inline base64 user images on verified vision models are supported; remote image URLs, images in tool messages, alternate routes, other generation/response-format options, multiple choices and `/v1/responses` are not. Except for this documented temperature compatibility behavior, unsupported requests fail explicitly rather than silently dropping fields or falling back to another model. The exact runtime model name and every raw response model must equal the granted canonical ID and use the standard Mistral endpoint. The pinned SDK 2.6.0 proxy-only guard disables SDK retries and HTTP redirects. Actual usage counters must be explicitly present and consistent; optional cache details are omitted rather than invented. Identity, usage or bound failures produce sanitized errors before any client-visible completion data; no false `[DONE]` marker.
+
+The proxy initially supports only its own **local launch profile**. Ordinary, operator-allowlisted routed ACP profiles still work exactly as before. The proxy cannot accept a caller-selected profile, account, endpoint, launcher, workspace, or fallback. Its warm native workers are separated from ordinary provider workers. Do not expose the port beyond the native Hermes proxy's intended access-control boundary. No billing/free-tier assumption is made; explicitly verify actual route, account eligibility and cost before a live completion test.
+
+Rollback: remove `subscription_proxy.enabled` or the explicit provider grant and stop the native proxy using Hermes's normal operation. Existing ACP provider behavior is unaffected. No changes to the pinned Vibe version or to its saved sign-in are required.
+
 ## Development
 
 This provider builds on Hermes's shared `ACPClient`. Run `PYTHONPATH=/path/to/hermes-agent python3 -m unittest discover -p 'test_*.py'` and `hermes plugins validate "$PWD" --install-deps`. Compatibility with Vibe is pinned because the subprocess shim uses its Python runtime internals.
